@@ -1,0 +1,6 @@
+{
+  "name": "Ultra Vision",
+  "description": "Multimodal AI vision scanner for instant scene analysis, object identification, OCR text extraction, and visual Q&A.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

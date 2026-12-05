@@ -1,0 +1,19 @@
+<resources>
+    <string name="app_name">Ultra Vision</string>
+    <string name="nav_scanner">Scanner</string>
+    <string name="nav_vault">Vault</string>
+    <string name="nav_lab">Lab</string>
+    <string name="action_pick_photo">Gallery</string>
+    <string name="action_capture">Capture frame</string>
+    <string name="action_new_scan">New Scan</string>
+    <string name="action_enable_camera">Enable Camera</string>
+    <string name="action_settings">Scanner Settings</string>
+    <string name="camera_permission_title">Live Optical Viewfinder</string>
+    <string name="camera_permission_subtitle">Grant camera access for instant real-time capture, or pick any photo from your gallery.</string>
+    <string name="vault_empty_title">Your Vision Vault is Empty</string>
+    <string name="vault_empty_subtitle">Capture or import an image in Scanner to save structured AI analyses, OCR transcripts, and color palettes.</string>
+    <string name="compare_title">Side-by-Side Compare</string>
+    <string name="compare_subtitle">Select two images to compare differences, specs, or condition changes.</string>
+    <string name="presets_title">Quick Vision Presets</string>
+    <string name="error_timeout">Vision analysis timed out. Please check your connection and try again.</string>
+</resources>
