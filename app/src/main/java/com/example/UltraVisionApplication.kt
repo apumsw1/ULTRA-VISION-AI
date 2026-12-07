@@ -2,7 +2,7 @@ package com.example
 
 import android.app.Application
 import android.util.Log
-import com.google.firebase.FirebaseApp
+import com.example.ai.configureAppCheck
 
 private const val TAG = "UltraVisionApp"
 
@@ -15,25 +15,25 @@ class UltraVisionApplication : Application() {
 
     fun ensureFirebaseInitialized(): Boolean {
         return try {
-            val apps = FirebaseApp.getApps(this)
-            if (apps.isEmpty()) {
-                val app = FirebaseApp.initializeApp(this)
-                isFirebaseConfigured = app != null
-                if (app == null) {
-                    firebaseConfigError = "Firebase configuration (google-services.json) is missing or invalid for ${packageName}."
-                    Log.e(TAG, firebaseConfigError!!)
-                } else {
-                    firebaseConfigError = null
-                    Log.d(TAG, "FirebaseApp initialized once in UltraVisionApplication.")
-                }
-            } else {
-                isFirebaseConfigured = true
+            val success = configureAppCheck(this)
+
+            isFirebaseConfigured = success
+
+            if (success) {
                 firebaseConfigError = null
+                Log.i(TAG, "Firebase and App Check initialized successfully.")
+            } else {
+                firebaseConfigError =
+                    "Firebase App Check initialization failed. Check Logcat."
+                Log.e(TAG, firebaseConfigError!!)
             }
-            isFirebaseConfigured
+
+            success
         } catch (e: Exception) {
             isFirebaseConfigured = false
-            firebaseConfigError = e.localizedMessage ?: "Failed to initialize FirebaseApp."
+            firebaseConfigError =
+                e.localizedMessage ?: "Firebase initialization failed."
+
             Log.e(TAG, "Firebase initialization error", e)
             false
         }
