@@ -32,11 +32,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Close
 import androidx.compose.material.icons.outlined.DocumentScanner
 import androidx.compose.material.icons.outlined.ErrorOutline
-import androidx.compose.material.icons.outlined.HelpOutline
 import androidx.compose.material.icons.outlined.Palette
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.Refresh
@@ -706,5 +706,5 @@ private fun modeIcon(mode: VisionMode) = when (mode) {
     VisionMode.OCR -> Icons.Outlined.DocumentScanner
     VisionMode.INSPECT -> Icons.Outlined.Science
     VisionMode.SCENE -> Icons.Outlined.Palette
-    VisionMode.CUSTOM -> Icons.Outlined.HelpOutline
+    VisionMode.CUSTOM -> Icons.AutoMirrored.Outlined.HelpOutline
 }

@@ -10,9 +10,17 @@
 /.idea/assetWizardSettings.xml
 .DS_Store
 /build
+/app/build
+/.build-outputs
 /captures
 .externalNativeBuild
 .cxx
 local.properties
 .env
+.env.*
+!.env.example
+*.keystore
+*.jks
 debug.keystore
+my-upload-key.jks
+

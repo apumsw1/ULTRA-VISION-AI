@@ -56,6 +56,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -84,6 +85,7 @@ import com.example.ui.viewmodel.OcrModuleUiState
 import com.example.ui.viewmodel.PhotoEvidenceUiState
 import com.example.ui.viewmodel.UploadModuleUiState
 import com.example.ui.viewmodel.VideoModuleUiState
+import kotlinx.coroutines.launch
 import java.io.File
 
 @Composable
@@ -107,14 +109,17 @@ fun PhotoEvidenceScreen(
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
     val galleryPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
         if (uri != null) {
-            // Decode synchronously on IO via existing flow? Pass through PhotoEvidence helper via ContentResolver
-            runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    android.graphics.BitmapFactory.decodeStream(stream)
+            coroutineScope.launch {
+                val bitmap = ImageStorageHelper.loadScaledBitmapFromUri(context, uri)
+                if (bitmap != null) {
+                    onPhotoCaptured(bitmap)
+                } else {
+                    onShowMessage("Unable to decode the selected photo.")
                 }
-            }.getOrNull()?.let(onPhotoCaptured)
+            }
         }
     }
 
