@@ -9,6 +9,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.example.model.AppThemeMode
 
 private val UltraVisionDarkColorScheme = darkColorScheme(
     primary = OpticalCyan,
@@ -77,9 +78,14 @@ val UltraVisionShapes = Shapes(
 
 @Composable
 fun UltraVisionTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.DARK,
     content: @Composable () -> Unit
 ) {
+    val darkTheme = when (themeMode) {
+        AppThemeMode.SYSTEM -> isSystemInDarkTheme()
+        AppThemeMode.DARK -> true
+        AppThemeMode.LIGHT -> false
+    }
     val colorScheme = if (darkTheme) UltraVisionDarkColorScheme else UltraVisionLightColorScheme
 
     MaterialTheme(
