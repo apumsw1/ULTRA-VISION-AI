@@ -29,14 +29,33 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # Use Android SDK already available on GitHub Ubuntu runner.
+      # Removed redundant setup-android action that failed at sdkmanager.
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
       - name: Grant Execute Permission for Gradle Wrapper
         run: chmod +x gradlew
+
+      - name: Verify Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          echo "ANDROID_SDK_ROOT=$ANDROID_SDK_ROOT"
+
+          if [ -z "$ANDROID_HOME" ] && [ -z "$ANDROID_SDK_ROOT" ]; then
+            echo "ERROR: Android SDK environment is missing."
+            exit 1
+          fi
+
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+
+          if [ ! -d "$SDK/platform-tools" ]; then
+            echo "ERROR: Android platform-tools not found."
+            exit 1
+          fi
+
+          echo "Android SDK verified."
 
       - name: Restore & Validate Firebase google-services.json
         env:
@@ -53,22 +72,37 @@ jobs:
           fi
 
           python3 - <<'PY'
-          import json, sys
+          import json
+          import sys
+
           with open("app/google-services.json", "r", encoding="utf-8") as f:
               data = json.load(f)
+
           clients = data.get("client", [])
+
           packages = [
-              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              c.get("client_info", {})
+               .get("android_client_info", {})
+               .get("package_name")
               for c in clients
           ]
+
           expected = "com.aistudio.ultravision.kxmqpv"
+
           if expected not in packages:
-              print(f"ERROR: Package '{expected}' missing in app/google-services.json")
+              print(
+                  f"ERROR: Package '{expected}' missing "
+                  "in app/google-services.json"
+              )
               sys.exit(1)
-          print(f"Verified app/google-services.json contains Android package '{expected}'.")
+
+          print(
+              f"Verified Firebase configuration for "
+              f"'{expected}'."
+          )
           PY
 
-      - name: Generate Temporary Debug Keystore for debugConfig
+      - name: Generate Temporary Debug Keystore
         run: |
           keytool -genkeypair -noprompt \
             -keystore "${{ github.workspace }}/debug.keystore" \
@@ -79,31 +113,60 @@ jobs:
             -keysize 2048 \
             -validity 10000 \
             -dname "CN=Android Debug,O=Android,C=US"
+
           if [ ! -s "${{ github.workspace }}/debug.keystore" ]; then
-            echo "ERROR: debug.keystore generation failed."
+            echo "ERROR: Debug keystore generation failed."
             exit 1
           fi
-          ls -lh "${{ github.workspace }}/debug.keystore"
+
+          echo "Debug keystore generated successfully."
+
+      - name: Verify Gradle Wrapper
+        run: |
+          if [ ! -f "./gradlew" ]; then
+            echo "ERROR: Gradle wrapper not found."
+            exit 1
+          fi
+
+          ./gradlew --version
 
       - name: Verify Dependency Resolution
-        run: ./gradlew --no-daemon :app:dependencies --configuration debugRuntimeClasspath
+        run: |
+          ./gradlew --no-daemon \
+            :app:dependencies \
+            --configuration debugRuntimeClasspath
 
-      - name: Run Clean, Unit Tests, Lint & Assemble Debug APK
-        run: ./gradlew --no-daemon clean testDebugUnitTest lintDebug assembleDebug
+      - name: Run Unit Tests
+        run: |
+          ./gradlew --no-daemon testDebugUnitTest
+
+      - name: Run Android Lint
+        run: |
+          ./gradlew --no-daemon lintDebug
+
+      - name: Build Debug APK
+        run: |
+          ./gradlew --no-daemon clean assembleDebug
 
       - name: Verify Generated Debug APK
         run: |
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
+
           if [ ! -f "$APK_PATH" ]; then
-            echo "ERROR: Debug APK not found at $APK_PATH"
+            echo "ERROR: Debug APK not found."
             exit 1
           fi
+
           APK_SIZE=$(stat -c%s "$APK_PATH")
+
           if [ "$APK_SIZE" -le 0 ]; then
-            echo "ERROR: Debug APK is empty ($APK_SIZE bytes)."
+            echo "ERROR: APK file is empty."
             exit 1
           fi
-          echo "Verified APK: $APK_PATH ($APK_SIZE bytes)"
+
+          echo "APK build successful."
+          echo "APK size: $APK_SIZE bytes"
+
           sha256sum "$APK_PATH"
 
       - name: Upload Debug APK Artifact
