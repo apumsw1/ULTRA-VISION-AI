@@ -62,7 +62,6 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
-import com.example.ai.configureAppCheck
 import com.example.model.EvidenceCategory
 import com.example.model.VisionMenu
 import com.example.ui.components.CameraActionBridge
@@ -151,7 +150,6 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
 
         // Configure Firebase App Check with launch intent before UI or ViewModels.
-        configureAppCheck(this, intent)
 
         enableEdgeToEdge()
 
