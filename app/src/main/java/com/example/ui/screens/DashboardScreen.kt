@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -25,9 +26,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Assessment
 import androidx.compose.material.icons.outlined.Collections
+import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.PhotoCamera
+import androidx.compose.material.icons.outlined.ReportProblem
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.UploadFile
+import androidx.compose.material.icons.outlined.ViewInAr
 import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -44,6 +48,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
@@ -51,10 +57,14 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.data.local.EnrolledFaceEntity
 import com.example.data.local.EvidenceEntity
 import com.example.data.repository.VisionPreferences
+import com.example.engine.Spatial3DEngine
+import com.example.model.AiProcessingMode
 import com.example.model.DetectedObject
 import com.example.model.VisionMenu
+import com.example.ui.components.AiExecutionTelemetryBar
 import com.example.ui.components.CameraActionBridge
 import com.example.ui.components.CornerCountingOverlayCard
 import com.example.ui.components.EmbeddedVisionCameraPanel
@@ -71,6 +81,9 @@ fun DashboardScreen(
     liveState: LiveVisionUiState,
     preferences: VisionPreferences,
     recentEvidence: List<EvidenceEntity>,
+    enrolledFaces: List<EnrolledFaceEntity>,
+    roadScanEnabled: Boolean,
+    roadDamageCount: Int,
     hasCameraPermission: Boolean,
     cameraBridge: CameraActionBridge,
     onRequestCameraPermission: () -> Unit,
@@ -82,6 +95,7 @@ fun DashboardScreen(
     onCameraStatusChanged: (String) -> Unit,
     onObjectTapped: (DetectedObject) -> Unit,
     onToggleCountingPause: () -> Unit,
+    onSelectAiMode: (AiProcessingMode) -> Unit,
     onQuickCapturePhoto: () -> Unit,
     onOpenMenu: (VisionMenu) -> Unit,
     onShowMessage: (String) -> Unit,
@@ -95,7 +109,7 @@ fun DashboardScreen(
             .padding(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Top Header: Brand + Online/AI/Camera status + Settings shortcut
+        // Top HUD Header: Brand + Online/Offline/Camera status + Settings shortcut
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -109,7 +123,7 @@ fun DashboardScreen(
                     color = MaterialTheme.colorScheme.primary
                 )
                 Text(
-                    text = "Online Visual Intelligence · Camera: ${liveState.cameraStatusLabel}",
+                    text = "HD Vision · Tracking · Spatial 3D · Road Scan AI · ${liveState.cameraStatusLabel}",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -124,7 +138,7 @@ fun DashboardScreen(
                 FilledTonalIconButton(
                     onClick = { onOpenMenu(VisionMenu.SETTINGS) },
                     modifier = Modifier
-                        .size(44.dp)
+                        .size(48.dp)
                         .testTag("dashboard_settings_btn")
                 ) {
                     Icon(Icons.Outlined.Settings, contentDescription = "Settings")
@@ -132,19 +146,35 @@ fun DashboardScreen(
             }
         }
 
-        // Offline / AI Unavailable Banner
-        if (!liveState.isOnline || liveState.lastError != null) {
+        // Honest Provider, Model, Resolution & AiProcessingMode Switcher Bar
+        AiExecutionTelemetryBar(
+            meta = liveState.executionMeta,
+            processingMode = preferences.aiProcessingMode,
+            resolutionLabel = preferences.cameraResolutionLabel,
+            onSelectMode = onSelectAiMode
+        )
+
+        if (!liveState.isOnline && preferences.aiProcessingMode == AiProcessingMode.ONLINE_PRIORITY) {
             Surface(
                 color = MaterialTheme.colorScheme.errorContainer,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text(
-                    text = if (!liveState.isOnline) {
-                        "Internet disconnected — cloud AI detection paused. Local gallery, saved reports & camera preview remain available."
-                    } else {
-                        "AI Notice: ${liveState.lastError}"
-                    },
+                    text = "Internet disconnected under Online Priority mode. Switch to Auto or Offline Only above to run LiteRT + ML Kit locally.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onErrorContainer,
+                    modifier = Modifier.padding(12.dp)
+                )
+            }
+        } else if (liveState.lastError != null) {
+            Surface(
+                color = MaterialTheme.colorScheme.errorContainer,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "AI Notice: ${liveState.lastError}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onErrorContainer,
                     modifier = Modifier.padding(12.dp)
@@ -152,7 +182,7 @@ fun DashboardScreen(
             }
         }
 
-        // Upper Corner Embedded Live Camera Preview + Compact Expandable Corner Counting Panel
+        // Live Camera + Real-Time Counting, Scene & Compact 3D Preview Split HUD
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -186,9 +216,10 @@ fun DashboardScreen(
                 onCameraStatusChanged = onCameraStatusChanged,
                 onShowMessage = onShowMessage,
                 compactControls = true,
+                resolutionLabel = preferences.cameraResolutionLabel,
                 modifier = Modifier
                     .weight(1.1f)
-                    .height(180.dp)
+                    .height(215.dp)
                     .testTag("dashboard_compact_camera")
             )
 
@@ -203,43 +234,72 @@ fun DashboardScreen(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                // Interactive Compact 3D Preview Card -> opens full Spatial 3D Viewer
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clickable { onOpenMenu(VisionMenu.SCENE_UNDERSTANDING) }
+                        .clickable { onOpenMenu(VisionMenu.SPATIAL_3D) }
+                        .testTag("dash_3d_preview_card")
                 ) {
                     Column(
-                        modifier = Modifier.padding(10.dp),
+                        modifier = Modifier.padding(8.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Text(
-                            text = liveState.scene.sceneType,
-                            style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                            fontWeight = FontWeight.Bold
-                        )
-                        Text(
-                            text = liveState.scene.description,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.ViewInAr,
+                                    contentDescription = "3D Preview",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                                Text(
+                                    text = "3D Preview",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Text(
+                                text = "${liveState.spatial3DObjects.size} objs",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(68.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF070C17))
+                        ) {
+                            Mini3DPreviewCanvas(
+                                spatialObjects = liveState.spatial3DObjects,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Quick Action Bar (Upload, Photo Capture, Evidence Gallery, Reports)
+        // Quick Action Bar (Capture Photo, Save Analysis, Gallery, Reports)
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Button(
                 onClick = { onOpenMenu(VisionMenu.FILE_UPLOAD) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("dash_upload_btn")
@@ -256,7 +316,7 @@ fun DashboardScreen(
                         onOpenMenu(VisionMenu.PHOTO_EVIDENCE)
                     }
                 },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("dash_capture_btn")
@@ -267,7 +327,7 @@ fun DashboardScreen(
             }
             OutlinedButton(
                 onClick = { onOpenMenu(VisionMenu.EVIDENCE_GALLERY) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("dash_gallery_btn")
@@ -278,7 +338,7 @@ fun DashboardScreen(
             }
             OutlinedButton(
                 onClick = { onOpenMenu(VisionMenu.REPORTS_HISTORY) },
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 10.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
                 modifier = Modifier
                     .weight(1f)
                     .testTag("dash_reports_btn")
@@ -286,6 +346,95 @@ fun DashboardScreen(
                 Icon(Icons.Outlined.Assessment, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
                 Text("Reports", style = MaterialTheme.typography.labelMedium, maxLines = 1)
+            }
+        }
+
+        // Road Scan AI & Road Trip Inspection Independent Quick Card
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            border = BorderStroke(
+                1.dp,
+                if (roadScanEnabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
+            ),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenMenu(VisionMenu.ROAD_SCAN_AI) }
+                .testTag("dash_road_scan_card")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.ReportProblem,
+                        contentDescription = null,
+                        tint = if (roadScanEnabled) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary
+                    )
+                    Column {
+                        Text(
+                            text = "ROAD SCAN AI & GPS Inspection",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "${if (roadScanEnabled) "Active" else "Inactive (Standby)"} · $roadDamageCount logged hazards · Repair Cost & Complaints",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                TextButton(onClick = { onOpenMenu(VisionMenu.ROAD_COMPLAINT_CENTER) }) {
+                    Text("Center")
+                }
+            }
+        }
+
+        // Face Recognition Strip (Consent-Based Enrolled Identities Only)
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            shape = RoundedCornerShape(16.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenMenu(VisionMenu.FACE_PERSON) }
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Outlined.Face, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                    Column {
+                        Text(
+                            text = "Authorized Face Recognition",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "${liveState.detectedFaces.size} live faces · ${enrolledFaces.size} enrolled profiles (unknown faces remain Unenrolled)",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                TextButton(onClick = { onOpenMenu(VisionMenu.FACE_PERSON) }) {
+                    Text("Enroll")
+                }
             }
         }
 
@@ -307,7 +456,7 @@ fun DashboardScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Outlined.Visibility, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                         Text(
-                            text = "Detection Results (${liveState.detectedObjects.size})",
+                            text = "Detection Results (${liveState.detectedObjects.size}) · ${liveState.scene.sceneType}",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -319,11 +468,7 @@ fun DashboardScreen(
 
                 if (liveState.detectedObjects.isEmpty()) {
                     Text(
-                        text = if (liveState.isLivePaused) {
-                            "Live detection is paused. Resume detection or open Image Analysis / Upload."
-                        } else {
-                            "Point the compact live camera at a street, garden, room, or object to inspect detections."
-                        },
+                        text = liveState.scene.description,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -345,7 +490,7 @@ fun DashboardScreen(
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        text = "${obj.trackingId} · ${obj.positionLabel} · ${obj.distanceBand}",
+                                        text = "${obj.trackingId} · ${obj.motionStatus} · ${obj.distanceBand}",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
@@ -357,14 +502,14 @@ fun DashboardScreen(
             }
         }
 
-        // Quick Access 17-Menu Strip
+        // Workspaces Grid
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             Text(
-                text = "Vision Workspaces (17)",
+                text = "Vision Workspaces (${VisionMenu.entries.size})",
                 style = MaterialTheme.typography.titleSmall,
                 fontWeight = FontWeight.SemiBold
             )
@@ -381,9 +526,7 @@ fun DashboardScreen(
                 ) {
                     pair.forEach { menu ->
                         Card(
-                            colors = CardDefaults.cardColors(
-                                containerColor = MaterialTheme.colorScheme.surfaceContainerLow
-                            ),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -412,9 +555,7 @@ fun DashboardScreen(
                             }
                         }
                     }
-                    if (pair.size == 1) {
-                        Spacer(modifier = Modifier.weight(1f))
-                    }
+                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
                 }
             }
         }
@@ -492,6 +633,48 @@ fun DashboardScreen(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun Mini3DPreviewCanvas(
+    spatialObjects: List<com.example.engine.Spatial3DObject>,
+    modifier: Modifier = Modifier
+) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        val gridColor = Color(0xFF1E293B)
+        for (i in -2..2) {
+            val p1 = Spatial3DEngine.projectPoint(i * 1.4f, 0f, 1.5f, 4.5f, 0.35f, 0.42f, w, h, 0.9f)
+            val p2 = Spatial3DEngine.projectPoint(i * 1.4f, 0f, 9f, 4.5f, 0.35f, 0.42f, w, h, 0.9f)
+            if (p1 != null && p2 != null) {
+                drawLine(gridColor, Offset(p1.x, p1.y), Offset(p2.x, p2.y), 1f)
+            }
+        }
+        spatialObjects.take(6).forEach { obj ->
+            val hw = obj.widthMeters / 2f
+            val c = categoryColor(obj.category)
+            val bl = Spatial3DEngine.projectPoint(obj.xMeters - hw, obj.yMeters, obj.zMeters, 4.5f, 0.35f, 0.42f, w, h, 0.9f)
+            val tr = Spatial3DEngine.projectPoint(obj.xMeters + hw, obj.yMeters + obj.heightMeters, obj.zMeters, 4.5f, 0.35f, 0.42f, w, h, 0.9f)
+            if (bl != null && tr != null) {
+                val left = minOf(bl.x, tr.x)
+                val top = minOf(bl.y, tr.y)
+                val boxW = kotlin.math.abs(tr.x - bl.x).coerceAtLeast(8f)
+                val boxH = kotlin.math.abs(tr.y - bl.y).coerceAtLeast(10f)
+                drawRect(
+                    color = c.copy(alpha = 0.25f),
+                    topLeft = Offset(left, top),
+                    size = androidx.compose.ui.geometry.Size(boxW, boxH)
+                )
+                drawRect(
+                    color = c,
+                    topLeft = Offset(left, top),
+                    size = androidx.compose.ui.geometry.Size(boxW, boxH),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.5f)
+                )
             }
         }
     }

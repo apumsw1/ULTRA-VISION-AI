@@ -34,6 +34,7 @@ fun AllMenusScreen(
     serviceStatus: OnlineServiceStatus,
     onOpenMenu: (VisionMenu) -> Unit,
     onOpenCompareLab: () -> Unit,
+    onOpenVault: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val grouped = VisionMenu.entries.groupBy { it.group }
@@ -51,14 +52,14 @@ fun AllMenusScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "All Vision Modules",
                     style = MaterialTheme.typography.headlineSmall,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = "17 dedicated online visual intelligence workspaces",
+                    text = "${VisionMenu.entries.size} visual intelligence & road inspection workspaces",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -127,6 +128,29 @@ fun AllMenusScreen(
                     Text("Side-by-side image comparison and quick domain presets", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Open Compare Lab")
+            }
+        }
+
+        Card(
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(onClick = onOpenVault)
+                .testTag("directory_archive_vault")
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Analysis Vault & Saved Scans", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                    Text("Search saved image analyses, inspect follow-up Q&A and starred scans", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
+                Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, contentDescription = "Open Analysis Vault")
             }
         }
     }

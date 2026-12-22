@@ -1,14 +1,23 @@
 package com.example.ui.viewmodel
 
 import android.graphics.Bitmap
+import com.example.ai.offline.OfflineCapabilityStatus
+import com.example.data.local.RoadTripEntity
+import com.example.engine.Spatial3DObject
+import com.example.model.AiExecutionMetadata
+import com.example.model.BoundingBox
 import com.example.model.CalibrationProfile
 import com.example.model.ChatTurn
 import com.example.model.CountingSnapshot
+import com.example.model.DetectedFaceInfo
 import com.example.model.DetectedObject
+import com.example.model.GpsReading
+import com.example.model.GpsTrackingStatus
 import com.example.model.OnlineMatchResult
 import com.example.model.OnlineServiceStatus
 import com.example.model.PlantDetailInfo
 import com.example.model.ProcessingTask
+import com.example.model.RoadDamageSeverity
 import com.example.model.SceneUnderstandingSnapshot
 import com.example.model.VisionAnalysisResult
 import com.example.model.VisionMode
@@ -31,7 +40,8 @@ data class ScannerUiState(
     val status: AnalysisStatus = AnalysisStatus.Idle,
     val followUpTurns: List<ChatTurn> = emptyList(),
     val isFollowUpLoading: Boolean = false,
-    val followUpError: String? = null
+    val followUpError: String? = null,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata()
 )
 
 sealed interface CompareStatus {
@@ -58,12 +68,16 @@ data class DetailChatState(
 data class LiveVisionUiState(
     val isOnline: Boolean = true,
     val serviceStatus: OnlineServiceStatus = OnlineServiceStatus.ONLINE,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata(),
+    val offlineCapabilities: OfflineCapabilityStatus? = null,
     val cameraStatusLabel: String = "Standby",
     val isCameraEnabled: Boolean = true,
     val isLivePaused: Boolean = false,
     val preferFrontCamera: Boolean = false,
     val latestFrameBitmap: Bitmap? = null,
     val detectedObjects: List<DetectedObject> = emptyList(),
+    val detectedFaces: List<DetectedFaceInfo> = emptyList(),
+    val spatial3DObjects: List<Spatial3DObject> = emptyList(),
     val scene: SceneUnderstandingSnapshot = SceneUnderstandingSnapshot(),
     val counting: CountingSnapshot = CountingSnapshot(),
     val calibration: CalibrationProfile = CalibrationProfile(),
@@ -75,6 +89,39 @@ data class LiveVisionUiState(
     val isLoadingMatches: Boolean = false,
     val lastError: String? = null,
     val activeFocusHint: String = ""
+)
+
+data class RoadLiveOverlayBox(
+    val detectionId: String,
+    val label: String,
+    val severity: RoadDamageSeverity,
+    val confidence: Float,
+    val box: BoundingBox,
+    val isMajorHazard: Boolean,
+    val isUncertain: Boolean
+)
+
+data class RoadScanUiState(
+    val isRoadScanEnabled: Boolean = false,
+    val isTripActive: Boolean = false,
+    val isTripPaused: Boolean = false,
+    val activeTrip: RoadTripEntity? = null,
+    val gpsStatus: GpsTrackingStatus = GpsTrackingStatus.GPS_INACTIVE,
+    val latestGps: GpsReading? = null,
+    val routePoints: List<GpsReading> = emptyList(),
+    val liveRoadBoxes: List<RoadLiveOverlayBox> = emptyList(),
+    val liveRoadCondition: String = "Road Scan Inactive",
+    val isAnalyzingFrame: Boolean = false,
+    val tripDistanceKm: Double = 0.0,
+    val tripMajorCount: Int = 0,
+    val tripMinorCount: Int = 0,
+    val tripEstimatedCost: Double = 0.0,
+    val currencySymbol: String = "₹",
+    val lastSavedPinMessage: String? = null,
+    val lastError: String? = null,
+    val isSyncingOffline: Boolean = false,
+    val lastCompiledPdfPath: String? = null,
+    val complaintStatusBanner: String? = null
 )
 
 data class ImageMatchingUiState(
@@ -102,7 +149,8 @@ data class PhotoEvidenceUiState(
     val notes: String = "",
     val isProcessing: Boolean = false,
     val savedFilePath: String? = null,
-    val error: String? = null
+    val error: String? = null,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata()
 )
 
 data class VideoModuleUiState(
@@ -112,7 +160,8 @@ data class VideoModuleUiState(
     val latestVideoPath: String? = null,
     val isAnalyzingVideo: Boolean = false,
     val analysisText: String = "",
-    val error: String? = null
+    val error: String? = null,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata()
 )
 
 data class OcrModuleUiState(
@@ -120,7 +169,8 @@ data class OcrModuleUiState(
     val extractedText: String = "",
     val summary: String = "",
     val isProcessing: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata()
 )
 
 data class UploadModuleUiState(
@@ -131,7 +181,8 @@ data class UploadModuleUiState(
     val documentPreviewText: String = "",
     val analysisResult: String = "",
     val isProcessing: Boolean = false,
-    val error: String? = null
+    val error: String? = null,
+    val executionMeta: AiExecutionMetadata = AiExecutionMetadata()
 )
 
 data class ProcessingCenterUiState(

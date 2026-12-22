@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -18,23 +19,30 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Face
 import androidx.compose.material.icons.outlined.Pause
+import androidx.compose.material.icons.outlined.PersonAdd
 import androidx.compose.material.icons.outlined.PhotoCamera
 import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.PrivacyTip
 import androidx.compose.material.icons.outlined.Spa
+import androidx.compose.material.icons.outlined.ViewInAr
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -42,17 +50,26 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import coil.compose.AsyncImage
+import com.example.data.local.EnrolledFaceEntity
+import com.example.data.local.ImageStorageHelper
 import com.example.data.repository.VisionPreferences
+import com.example.model.DetectedFaceInfo
 import com.example.model.DetectedObject
 import com.example.model.ObjectCategory
+import com.example.ui.components.AiExecutionTelemetryBar
 import com.example.ui.components.CameraActionBridge
 import com.example.ui.components.DedicatedTopBar
 import com.example.ui.components.EmbeddedVisionCameraPanel
 import com.example.ui.components.categoryColor
 import com.example.ui.viewmodel.LiveVisionUiState
+import java.io.File
 
 @Composable
 fun LiveVisionScreen(
@@ -70,6 +87,7 @@ fun LiveVisionScreen(
     onCameraStatusChanged: (String) -> Unit,
     onObjectTapped: (DetectedObject) -> Unit,
     onCaptureEvidencePhoto: () -> Unit,
+    onOpen3DViewer: () -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     Column(
@@ -86,6 +104,12 @@ fun LiveVisionScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AiExecutionTelemetryBar(
+                meta = liveState.executionMeta,
+                processingMode = preferences.aiProcessingMode,
+                resolutionLabel = preferences.cameraResolutionLabel
+            )
+
             EmbeddedVisionCameraPanel(
                 isCameraEnabled = liveState.isCameraEnabled,
                 isLiveAnalysisPaused = liveState.isLivePaused,
@@ -114,6 +138,7 @@ fun LiveVisionScreen(
                 onCameraStatusChanged = onCameraStatusChanged,
                 onShowMessage = onShowMessage,
                 compactControls = false,
+                resolutionLabel = preferences.cameraResolutionLabel,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(270.dp)
@@ -122,7 +147,7 @@ fun LiveVisionScreen(
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
                     onClick = onTogglePause,
@@ -135,8 +160,8 @@ fun LiveVisionScreen(
                         contentDescription = null,
                         modifier = Modifier.size(18.dp)
                     )
-                    Spacer(Modifier.width(6.dp))
-                    Text(if (liveState.isLivePaused) "Resume AI" else "Pause AI")
+                    Spacer(Modifier.width(4.dp))
+                    Text(if (liveState.isLivePaused) "Resume" else "Pause")
                 }
                 OutlinedButton(
                     onClick = onCaptureEvidencePhoto,
@@ -145,8 +170,18 @@ fun LiveVisionScreen(
                         .testTag("live_capture_evidence_btn")
                 ) {
                     Icon(Icons.Outlined.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text("Capture Photo")
+                    Spacer(Modifier.width(4.dp))
+                    Text("Capture")
+                }
+                OutlinedButton(
+                    onClick = onOpen3DViewer,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("live_open_3d_btn")
+                ) {
+                    Icon(Icons.Outlined.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("3D View")
                 }
             }
 
@@ -172,7 +207,7 @@ fun LiveVisionScreen(
 
             if (liveState.detectedObjects.isEmpty()) {
                 Text(
-                    text = "Waiting for detections. Sampling every ${preferences.frameIntervalMs / 1000f}s when online.",
+                    text = "Waiting for detections. Sampling every ${preferences.frameIntervalMs / 1000f}s.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -250,6 +285,7 @@ fun ObjectDetectionScreen(
                 onVideoRecorded = {},
                 onCameraStatusChanged = onCameraStatusChanged,
                 onShowMessage = onShowMessage,
+                resolutionLabel = preferences.cameraResolutionLabel,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(210.dp)
@@ -370,6 +406,7 @@ fun PlantNatureScreen(
                 onVideoRecorded = {},
                 onCameraStatusChanged = onCameraStatusChanged,
                 onShowMessage = onShowMessage,
+                resolutionLabel = preferences.cameraResolutionLabel,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(220.dp)
@@ -429,6 +466,7 @@ fun PlantNatureScreen(
 fun FacePersonScreen(
     liveState: LiveVisionUiState,
     preferences: VisionPreferences,
+    enrolledFaces: List<EnrolledFaceEntity>,
     hasCameraPermission: Boolean,
     cameraBridge: CameraActionBridge,
     onBack: () -> Unit,
@@ -441,18 +479,22 @@ fun FacePersonScreen(
     onCameraStatusChanged: (String) -> Unit,
     onObjectTapped: (DetectedObject) -> Unit,
     onToggleFaceConsent: (Boolean) -> Unit,
+    onEnrollFace: (DetectedFaceInfo, String) -> Unit,
+    onDeleteEnrolledFace: (EnrolledFaceEntity) -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val people = liveState.detectedObjects.filter {
         it.category == ObjectCategory.PERSON || it.category == ObjectCategory.FACE
     }
+    var enrollTarget by remember { mutableStateOf<DetectedFaceInfo?>(null) }
+    var enrollName by remember { mutableStateOf("") }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        DedicatedTopBar(title = "Face & Person Detection", status = liveState.serviceStatus, onBack = onBack)
+        DedicatedTopBar(title = "Face & Person Recognition", status = liveState.serviceStatus, onBack = onBack)
 
         Column(
             modifier = Modifier
@@ -468,10 +510,10 @@ fun FacePersonScreen(
                 Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Icon(Icons.Outlined.PrivacyTip, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                        Text("Privacy & Consent Safeguard", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                        Text("Consent-Based Face Recognition Policy", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     }
                     Text(
-                        text = "Detects visible people and face regions without unauthorized private identity lookup.",
+                        text = "Matches only locally enrolled, consent-authorized profiles stored on this device. Unknown individuals are strictly labeled \"Unenrolled Face\" without guessing.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -480,7 +522,7 @@ fun FacePersonScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text("Allow Face Region Analysis", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
+                        Text("Enable Face Detection & Local Matching", style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.Medium)
                         Switch(
                             checked = preferences.faceRecognitionConsent,
                             onCheckedChange = onToggleFaceConsent,
@@ -518,10 +560,123 @@ fun FacePersonScreen(
                     onVideoRecorded = {},
                     onCameraStatusChanged = onCameraStatusChanged,
                     onShowMessage = onShowMessage,
+                    resolutionLabel = preferences.cameraResolutionLabel,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(220.dp)
                 )
+
+                Text(
+                    text = "Detected Faces (${liveState.detectedFaces.size})",
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold
+                )
+                if (liveState.detectedFaces.isEmpty()) {
+                    Text(
+                        text = "No faces currently locked by ML Kit Face Detector. Point camera at a consenting face to match or enroll.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                } else {
+                    liveState.detectedFaces.forEach { face ->
+                        val cropBmp = liveState.latestFrameBitmap?.let {
+                            ImageStorageHelper.cropNormalizedRegion(it, face.box)
+                        }
+                        Card(
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                            shape = RoundedCornerShape(14.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (cropBmp != null) {
+                                    Image(
+                                        bitmap = cropBmp.asImageBitmap(),
+                                        contentDescription = face.displayLabel,
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier
+                                            .size(52.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                    )
+                                }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(face.displayLabel, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                    val sim = face.matchSimilarity?.let { "Match ${(it * 100).toInt()}%" } ?: "Not Enrolled"
+                                    Text("${face.trackingId} · $sim", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                                if (!face.isAuthorizedEnrolledMatch && face.landmarkSignatureJson.isNotBlank()) {
+                                    OutlinedButton(
+                                        onClick = {
+                                            enrollTarget = face
+                                            enrollName = ""
+                                        },
+                                        modifier = Modifier.testTag("enroll_face_btn_${face.trackingId}")
+                                    ) {
+                                        Icon(Icons.Outlined.PersonAdd, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Enroll")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "Enrolled Authorized Identities (${enrolledFaces.size})",
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Bold
+            )
+            if (enrolledFaces.isEmpty()) {
+                Text(
+                    text = "No authorized face profiles enrolled on this device yet.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                enrolledFaces.forEach { profile ->
+                    Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            val thumbFile = File(profile.thumbnailPath)
+                            if (profile.thumbnailPath.isNotBlank() && thumbFile.exists()) {
+                                AsyncImage(
+                                    model = thumbFile,
+                                    contentDescription = profile.displayName,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier
+                                        .size(44.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                )
+                            } else {
+                                Icon(Icons.Outlined.Face, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(profile.displayName, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("Local Landmark Signature Stored", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            IconButton(
+                                onClick = {
+                                    onDeleteEnrolledFace(profile)
+                                    onShowMessage("Removed ${profile.displayName} from enrolled profiles.")
+                                },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(Icons.Outlined.Delete, contentDescription = "Remove enrolled face")
+                            }
+                        }
+                    }
+                }
             }
 
             Card(
@@ -552,6 +707,42 @@ fun FacePersonScreen(
                 DetectedObjectRowCard(obj = person, onClick = { onObjectTapped(person) })
             }
         }
+    }
+
+    enrollTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { enrollTarget = null },
+            title = { Text("Enroll Authorized Face") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Only enroll faces with explicit person consent. Signature is stored locally in encrypted app database.",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    OutlinedTextField(
+                        value = enrollName,
+                        onValueChange = { enrollName = it },
+                        label = { Text("Authorized Identity Name") },
+                        singleLine = true,
+                        modifier = Modifier.testTag("enroll_face_name_input")
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        if (enrollName.isNotBlank()) {
+                            onEnrollFace(target, enrollName.trim())
+                            onShowMessage("Enrolled ${enrollName.trim()} locally.")
+                            enrollTarget = null
+                        }
+                    }
+                ) { Text("Save Profile") }
+            },
+            dismissButton = {
+                TextButton(onClick = { enrollTarget = null }) { Text("Cancel") }
+            }
+        )
     }
 }
 
@@ -610,3 +801,4 @@ fun DetectedObjectRowCard(
         }
     }
 }
+

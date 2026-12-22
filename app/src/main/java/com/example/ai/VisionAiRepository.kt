@@ -4,12 +4,16 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.util.Log
 import com.example.UltraVisionApplication
+import com.example.model.AiExecutionMetadata
 import com.example.model.AiResponseDetail
 import com.example.model.BoundingBox
 import com.example.model.ChatTurn
 import com.example.model.ObjectCategory
 import com.example.model.PlantDetailInfo
 import com.example.model.RawDetection
+import com.example.model.RawRoadDamageDetection
+import com.example.model.RoadDamageSeverity
+import com.example.model.RoadDamageType
 import com.example.model.SceneUnderstandingSnapshot
 import com.example.model.VisionAnalysisResult
 import com.example.model.VisionMode
@@ -29,7 +33,11 @@ import com.google.firebase.ai.type.thinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withTimeout
 import org.json.JSONArray
 import org.json.JSONObject
@@ -59,9 +67,27 @@ data class LiveSceneDetectionPayload(
     val detections: List<RawDetection>
 )
 
+data class RoadDamageDetectionPayload(
+    val roadSurfaceCondition: String,
+    val hazards: List<RawRoadDamageDetection>,
+    val excludedHarmlessNotes: List<String> = emptyList()
+)
+
 class FirebaseConfigUnavailableException(message: String) : IllegalStateException(message)
 
 class VisionAiRepository(private val appContext: Context) {
+
+    private val _lastExecutionMetadata = MutableStateFlow(
+        AiExecutionMetadata(
+            providerName = "Gemini AI Logic",
+            modelName = PRIMARY_MODEL,
+            isOffline = false,
+            usedFallback = false,
+            workersAiStatus = "Not Configured",
+            acceleratorLabel = "Cloud"
+        )
+    )
+    val lastExecutionMetadata: StateFlow<AiExecutionMetadata> = _lastExecutionMetadata.asStateFlow()
 
     private val visionSchema = Schema.obj(
         properties = mapOf(
@@ -148,6 +174,39 @@ class VisionAiRepository(private val appContext: Context) {
         optionalProperties = listOf("scientificName", "plantFamily", "similarSpecies", "searchQueries")
     )
 
+    private val roadDamageItemSchema = Schema.obj(
+        properties = mapOf(
+            "damageType" to Schema.string(description = "Specific defect: Small Pothole, Medium Pothole, Large Pothole, Deep Pothole, Water-Filled Pothole, Water-Partially Hidden Pothole, Broken Road Surface, Cracked Asphalt, Longitudinal Crack, Transverse Crack, Alligator Cracking, Broken / Missing Pavement, Exposed Underlying Road Layers, Uneven Road Surface, Damaged Road Edge, Depression / Sinking Road Section, Damaged Speed Breaker, Large Road Erosion, Broken / Missing Manhole Cover, Open Manhole Hazard, Damaged Drainage Cover, Broken Roadside Drain, Damaged Road Barrier, Minor Cosmetic Surface Wear, or Unconfirmed Surface Anomaly"),
+            "severity" to Schema.string(description = "One of: LOW, MEDIUM, HIGH, CRITICAL"),
+            "confidence" to Schema.double(description = "Visual confidence from 0.0 to 1.0"),
+            "ymin" to Schema.integer(description = "Normalized top coordinate 0..1000"),
+            "xmin" to Schema.integer(description = "Normalized left coordinate 0..1000"),
+            "ymax" to Schema.integer(description = "Normalized bottom coordinate 0..1000"),
+            "xmax" to Schema.integer(description = "Normalized right coordinate 0..1000"),
+            "description" to Schema.string(description = "Clear factual description of visible defect, standing water, exposed edges, or broken infrastructure"),
+            "estimatedDimensionsNote" to Schema.string(description = "Qualitative size/depth impression ONLY (do not invent exact cm/mm metric readings from monocular pixels)"),
+            "safetyRiskNote" to Schema.string(description = "Vehicle tire/rim/suspension or pedestrian accident risk if substantial"),
+            "isMajorHazard" to Schema.boolean(description = "true ONLY for substantial qualifying road damage (medium/large/deep/water-filled potholes, broken surface, deep cracks, sunken sections, open/broken manholes, barriers); false for minor stones/scratches/cosmetic wear"),
+            "isUncertain" to Schema.boolean(description = "true if shadow/puddle/lighting creates visual ambiguity")
+        ),
+        optionalProperties = listOf("estimatedDimensionsNote", "safetyRiskNote", "isUncertain")
+    )
+
+    private val roadDamageSchema = Schema.obj(
+        properties = mapOf(
+            "roadSurfaceCondition" to Schema.string(description = "Brief road surface summary e.g. Clear Asphalt, Wet Hazardous Surface, Heavily Potholed"),
+            "hazards" to Schema.array(
+                items = roadDamageItemSchema,
+                description = "Confirmed road damage defects visible in the frame. Exclude tree shadows, lane paint lines, dry harmless stains, single loose gravel stones, and harmless puddles."
+            ),
+            "excludedHarmlessNotes" to Schema.array(
+                items = Schema.string(),
+                description = "Optional note of shadows, glare, or road markings intentionally ignored"
+            )
+        ),
+        optionalProperties = listOf("excludedHarmlessNotes")
+    )
+
     private val sharedSystemInstruction = content {
         text(
             "You are Ultra Vision AI, an online multimodal computer vision intelligence engine. " +
@@ -155,6 +214,17 @@ class VisionAiRepository(private val appContext: Context) {
                 "In nature/garden scenes, detect each visible tree, flower, bush, grass patch, and plant separately. " +
                 "Never fabricate certainty or identity when visual evidence is insufficient; label unclear objects as Unknown Object or Possible Match. " +
                 "Never identify private individuals by name."
+        )
+    }
+
+    private val roadInspectionSystemInstruction = content {
+        text(
+            "You are ULTRA VISION AI — Road Scan AI Infrastructure Inspector. " +
+                "Analyze road surface video frames strictly for genuine structural hazards: potholes (small, medium, large, deep, water-filled, partially water-hidden), " +
+                "broken/collapsed asphalt, longitudinal/transverse/alligator cracks, missing pavement, exposed sub-base, sunken depressions, damaged road edges/speed breakers/barriers, " +
+                "and broken/open manholes or drainage covers. " +
+                "CRITICAL ANTI-FALSE-POSITIVE RULES: Do NOT report tree/vehicle shadows, white/yellow lane paint, zebra crossings, harmless wet puddles without broken cavity walls, single loose stones, or minor cosmetic scratches as major damage. " +
+                "Set isMajorHazard=true ONLY when damage poses real vehicle/road safety impact. Never claim exact millimeter depth from a single image."
         )
     }
 
@@ -238,6 +308,22 @@ class VisionAiRepository(private val appContext: Context) {
         )
     }
 
+    private val primaryRoadModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = PRIMARY_MODEL,
+            generationConfig = structuredConfig(roadDamageSchema, 6144, ThinkingLevel.LOW),
+            systemInstruction = roadInspectionSystemInstruction
+        )
+    }
+
+    private val fallbackRoadModel: GenerativeModel by lazy {
+        Firebase.ai.generativeModel(
+            modelName = FALLBACK_MODEL,
+            generationConfig = structuredConfig(roadDamageSchema, 6144, ThinkingLevel.MINIMAL),
+            systemInstruction = roadInspectionSystemInstruction
+        )
+    }
+
     fun verifyFirebaseConfigured() {
         val apps = runCatching { FirebaseApp.getApps(appContext) }.getOrDefault(emptyList())
         if (apps.isEmpty()) {
@@ -268,20 +354,44 @@ class VisionAiRepository(private val appContext: Context) {
         block: suspend (GenerativeModel) -> T
     ): T {
         verifyFirebaseConfigured()
-        try {
-            return withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
-        } catch (e: TimeoutCancellationException) {
-            currentCoroutineContext().ensureActive()
-            Log.w(TAG, "Primary model timed out after ${PRIMARY_TIMEOUT_MS}ms; falling back", e)
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            if (!isTransientAiFailure(e)) {
+        for (attempt in 0..1) {
+            try {
+                val res = withTimeout(PRIMARY_TIMEOUT_MS) { block(primary) }
+                _lastExecutionMetadata.value = AiExecutionMetadata(
+                    providerName = "Gemini AI Logic",
+                    modelName = PRIMARY_MODEL,
+                    isOffline = false,
+                    usedFallback = false,
+                    workersAiStatus = "Not Configured",
+                    acceleratorLabel = "Cloud"
+                )
+                return res
+            } catch (e: TimeoutCancellationException) {
+                currentCoroutineContext().ensureActive()
+                Log.w(TAG, "Primary model timed out on attempt ${attempt + 1}", e)
+                if (attempt == 1) break
+            } catch (e: CancellationException) {
                 throw e
+            } catch (e: Exception) {
+                if (!isTransientAiFailure(e)) {
+                    throw e
+                }
+                Log.w(TAG, "Primary model hit transient error on attempt ${attempt + 1}", e)
+                if (attempt == 0) {
+                    delay(600L)
+                }
             }
-            Log.w(TAG, "Primary model hit transient error; falling back", e)
         }
-        return withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        val fallbackResult = withTimeout(FALLBACK_TIMEOUT_MS) { block(fallback) }
+        _lastExecutionMetadata.value = AiExecutionMetadata(
+            providerName = "Gemini AI Logic",
+            modelName = FALLBACK_MODEL,
+            isOffline = false,
+            usedFallback = true,
+            workersAiStatus = "Not Configured",
+            acceleratorLabel = "Cloud Fallback"
+        )
+        return fallbackResult
     }
 
     suspend fun detectLiveSceneObjects(
@@ -328,6 +438,40 @@ class VisionAiRepository(private val appContext: Context) {
         }
 
         return parseLiveSceneJson(jsonString, confidenceThreshold)
+    }
+
+    suspend fun detectRoadDamage(
+        bitmap: Bitmap,
+        confidenceThreshold: Float,
+        majorOnly: Boolean
+    ): RoadDamageDetectionPayload {
+        val instruction = buildString {
+            append("Inspect this road frame for potholes, road surface collapses, deep cracks, sunken sections, damaged speed breakers, and broken/open manholes or drainage infrastructure. ")
+            if (majorOnly) {
+                append("Prioritize major hazardous damage (CRITICAL/HIGH/MEDIUM). Do not elevate minor stones, single bricks, hairline scratches, shadows, or lane markings to major damage.")
+            } else {
+                append("Include all clear potholes, cracks, and infrastructure issues, clearly distinguishing minor observations (LOW, isMajorHazard=false) from major hazards.")
+            }
+        }
+        val prompt = content {
+            image(bitmap)
+            text(instruction)
+        }
+        val jsonString = runWithFallback(
+            primary = primaryRoadModel,
+            fallback = fallbackRoadModel
+        ) { model ->
+            val buffer = StringBuilder()
+            model.generateContentStream(prompt).collect { chunk ->
+                val delta = chunk.text
+                if (!delta.isNullOrEmpty()) buffer.append(delta)
+            }
+            buffer.toString()
+        }
+        if (jsonString.isBlank()) {
+            throw IllegalStateException("Road damage detection model returned an empty response.")
+        }
+        return parseRoadDamageJson(jsonString, confidenceThreshold, majorOnly)
     }
 
     suspend fun identifyPlantDetails(bitmap: Bitmap): PlantDetailInfo {
@@ -654,6 +798,65 @@ class VisionAiRepository(private val appContext: Context) {
                 }
             }
             return LiveSceneDetectionPayload(scene = scene, detections = detections)
+        }
+
+        fun parseRoadDamageJson(
+            jsonString: String,
+            confidenceThreshold: Float,
+            majorOnly: Boolean
+        ): RoadDamageDetectionPayload {
+            val obj = JSONObject(jsonString)
+            val surface = obj.optString("roadSurfaceCondition").ifBlank { "Road Surface Inspected" }
+            val excluded = obj.optJSONArray("excludedHarmlessNotes").toStaticStringList()
+            val arr = obj.optJSONArray("hazards")
+            val hazards = mutableListOf<RawRoadDamageDetection>()
+
+            if (arr != null) {
+                val floor = (confidenceThreshold * 0.85f).coerceIn(0.35f, 0.85f)
+                for (i in 0 until arr.length()) {
+                    val item = arr.optJSONObject(i) ?: continue
+                    val conf = item.optDouble("confidence", 0.5).toFloat().coerceIn(0f, 1f)
+                    if (conf < floor) continue
+
+                    val typeStr = item.optString("damageType").trim()
+                    val damageType = RoadDamageType.fromRawLabel(typeStr)
+                    val sevStr = item.optString("severity").trim().uppercase()
+                    val severity = runCatching { RoadDamageSeverity.valueOf(sevStr) }
+                        .getOrDefault(if (damageType.defaultMajorEligible) RoadDamageSeverity.MEDIUM else RoadDamageSeverity.LOW)
+
+                    val isMajor = item.optBoolean("isMajorHazard", damageType.defaultMajorEligible) &&
+                        severity != RoadDamageSeverity.LOW &&
+                        damageType != RoadDamageType.MINOR_SURFACE_WEAR
+
+                    if (majorOnly && !isMajor) continue
+
+                    val ymin = (item.optInt("ymin", 450).coerceIn(0, 960)) / 1000f
+                    val xmin = (item.optInt("xmin", 150).coerceIn(0, 960)) / 1000f
+                    val ymax = (item.optInt("ymax", 920).coerceIn((ymin * 1000).toInt() + 25, 1000)) / 1000f
+                    val xmax = (item.optInt("xmax", 850).coerceIn((xmin * 1000).toInt() + 25, 1000)) / 1000f
+
+                    hazards.add(
+                        RawRoadDamageDetection(
+                            damageType = damageType,
+                            severity = severity,
+                            confidence = conf,
+                            box = BoundingBox(top = ymin, left = xmin, bottom = ymax, right = xmax),
+                            description = item.optString("description").ifBlank { damageType.label },
+                            estimatedDimensionsNote = item.optString("estimatedDimensionsNote")
+                                .ifBlank { "Visual extent estimated from frame; category-assumed depth used for cost estimate." },
+                            safetyRiskNote = item.optString("safetyRiskNote")
+                                .ifBlank { if (isMajor) "Substantial road surface hazard" else "Minor surface observation" },
+                            isMajorHazard = isMajor,
+                            isUncertain = item.optBoolean("isUncertain", conf < confidenceThreshold)
+                        )
+                    )
+                }
+            }
+            return RoadDamageDetectionPayload(
+                roadSurfaceCondition = surface,
+                hazards = hazards,
+                excludedHarmlessNotes = excluded
+            )
         }
 
         private fun JSONArray?.toStaticStringList(): List<String> {

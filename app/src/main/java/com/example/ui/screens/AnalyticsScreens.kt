@@ -184,6 +184,37 @@ fun ObjectCountingScreen(
                         }
                     }
 
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("Virtual-Line Entries", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = counting.entriesCount.toString(),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.secondary
+                                )
+                            }
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text("Virtual-Line Exits", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = counting.exitsCount.toString(),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = MaterialTheme.colorScheme.tertiary
+                                )
+                            }
+                        }
+                    }
+
                     if (counting.personPresentationEstimateEnabled) {
                         Card(
                             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
@@ -526,10 +557,14 @@ fun SceneUnderstandingScreen(
     liveState: LiveVisionUiState,
     vqaState: SceneVqaUiState,
     onBack: () -> Unit,
+    onPickSceneImage: (Uri) -> Unit = {},
     onAskQuestion: (String) -> Unit
 ) {
     var question by remember { mutableStateOf("") }
     val scene = liveState.scene
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onPickSceneImage(uri)
+    }
 
     Column(
         modifier = Modifier
@@ -545,15 +580,57 @@ fun SceneUnderstandingScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            OutlinedButton(
+                onClick = { picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("scene_pick_image_btn")
+            ) {
+                Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Pick Image for Scene Analysis")
+            }
+
+            liveState.latestFrameBitmap?.let { bmp ->
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Latest inspected scene",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(170.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                )
+            }
+
+            // 1. Detected Objects Section
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+                shape = RoundedCornerShape(14.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("Detected Objects (${liveState.detectedObjects.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    if (liveState.detectedObjects.isEmpty()) {
+                        Text("No objects parsed yet for current frame.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        Text(
+                            text = liveState.detectedObjects.joinToString(" · ") { "${it.label} (${(it.confidence * 100).toInt()}%)" },
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
+                }
+            }
+
+            // 2. Scene Description & Relationships
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 shape = RoundedCornerShape(16.dp)
             ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(scene.sceneType, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
+                    Text("Scene: ${scene.sceneType}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, color = MaterialTheme.colorScheme.primary)
                     Text(scene.description, style = MaterialTheme.typography.bodyMedium)
                     if (scene.relationships.isNotEmpty()) {
-                        Text("Object Relationships", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                        Text("Spatial Relationships", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
                         scene.relationships.forEach { rel ->
                             Text("• $rel", style = MaterialTheme.typography.bodySmall)
                         }
@@ -570,7 +647,8 @@ fun SceneUnderstandingScreen(
                 }
             }
 
-            Text("Visual Question Answering (Live Scene)", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            // 3. Visual Question Answering
+            Text("Visual Question Answering", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
                     value = question,

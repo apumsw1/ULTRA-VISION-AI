@@ -8,32 +8,49 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.ai.FirebaseConfigUnavailableException
 import com.example.ai.VisionAiRepository
+import com.example.ai.offline.OfflineFaceEngine
+import com.example.ai.offline.OfflineVisionCoordinator
 import com.example.data.local.AppDatabase
+import com.example.data.local.EnrolledFaceEntity
 import com.example.data.local.EvidenceEntity
 import com.example.data.local.ImageStorageHelper
 import com.example.data.local.ReportEntity
+import com.example.data.local.RoadAuditLogEntity
+import com.example.data.local.RoadDamageEntity
+import com.example.data.local.RoadTripEntity
 import com.example.data.local.ScanRecord
+import com.example.data.local.VehicleDamageEntity
+import com.example.data.local.WalletTransactionEntity
+import com.example.data.repository.RoadInspectionRepository
 import com.example.data.repository.ScanRepository
 import com.example.data.repository.VisionPreferences
 import com.example.engine.CountingEngine
 import com.example.engine.ObjectTrackingEngine
+import com.example.engine.Spatial3DEngine
 import com.example.engine.SpeedDistanceAnalyzer
+import com.example.model.AiExecutionMetadata
+import com.example.model.AiProcessingMode
 import com.example.model.AiResponseDetail
 import com.example.model.AppThemeMode
 import com.example.model.CalibrationProfile
 import com.example.model.ChatTurn
+import com.example.model.ComplaintStatus
 import com.example.model.CountingZoneMode
+import com.example.model.DetectedFaceInfo
 import com.example.model.DetectedObject
 import com.example.model.EvidenceCategory
+import com.example.model.FinancialSummarySnapshot
 import com.example.model.ObjectCategory
 import com.example.model.OnlineServiceStatus
 import com.example.model.ProcessingTask
 import com.example.model.ReportCategory
+import com.example.model.RoadDamageType
 import com.example.model.TaskState
 import com.example.model.VisionMode
 import com.example.model.VisionPreset
 import com.example.network.ConnectivityMonitor
 import com.example.network.ImageMatchingService
+import com.example.network.RoadLocationTracker
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
@@ -55,10 +72,14 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         application,
         database.scanDao(),
         database.evidenceDao(),
-        database.reportDao()
+        database.reportDao(),
+        database.enrolledFaceDao()
     )
+    private val roadRepository = RoadInspectionRepository(application, database.roadInspectionDao())
     private val aiRepository = VisionAiRepository(application)
+    private val offlineCoordinator = OfflineVisionCoordinator(application)
     private val connectivityMonitor = ConnectivityMonitor(application)
+    private val locationTracker = RoadLocationTracker(application, viewModelScope)
     private val imageMatchingService = ImageMatchingService()
     private val trackingEngine = ObjectTrackingEngine()
     private val countingEngine = CountingEngine()
@@ -102,6 +123,48 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     val allReports: StateFlow<List<ReportEntity>> = scanRepository.allReports
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
+    val enrolledFaces: StateFlow<List<EnrolledFaceEntity>> = scanRepository.allEnrolledFaces
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val roadTrips: StateFlow<List<RoadTripEntity>> = roadRepository.allTrips
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val roadDamages: StateFlow<List<RoadDamageEntity>> = roadRepository.allDamages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val roadComplaints: StateFlow<List<com.example.data.local.ComplaintEntity>> = roadRepository.allComplaints
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val vehicleDamages: StateFlow<List<VehicleDamageEntity>> = roadRepository.allVehicleDamages
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val walletTransactions: StateFlow<List<WalletTransactionEntity>> = roadRepository.allWalletTransactions
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val roadAuditLogs: StateFlow<List<RoadAuditLogEntity>> = roadRepository.auditLogs
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    val financialSummary: StateFlow<FinancialSummarySnapshot> = combine(
+        roadDamages,
+        vehicleDamages,
+        walletTransactions
+    ) { rDamages, vDamages, txs ->
+        val majorRoadCost = rDamages.filter { it.isMajorDamage }.sumOf { it.estimatedCost }
+        val vehicleClaims = vDamages.sumOf { it.estimatedClaimAmount }
+        val approvedVehicle = vDamages.filter { it.claimStatus == "APPROVED" }.sumOf { it.approvedAmount }
+        val pendingVehicle = (vehicleClaims - approvedVehicle).coerceAtLeast(0.0)
+        val receivedVerified = txs.filter { it.isVerifiedReceived }.sumOf { it.amount }
+        FinancialSummarySnapshot(
+            estimatedRoadRepairValue = majorRoadCost,
+            vehicleDamageClaimsTotal = vehicleClaims,
+            pendingCompensation = pendingVehicle,
+            approvedCompensation = approvedVehicle,
+            receivedCompensation = receivedVerified,
+            withdrawableBalance = receivedVerified,
+            currencySymbol = rDamages.firstOrNull()?.currencySymbol ?: "₹"
+        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), FinancialSummarySnapshot())
+
     val filteredVaultScans: StateFlow<List<ScanRecord>> = combine(
         scanRepository.allScans,
         _vaultQuery,
@@ -124,7 +187,23 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         scope = viewModelScope,
         scanRepository = scanRepository,
         aiRepository = aiRepository,
+        offlineCoordinator = offlineCoordinator,
         imageMatchingService = imageMatchingService,
+        isOnlineProvider = { _liveState.value.isOnline },
+        prefsProvider = { preferences.value },
+        trackTaskStart = ::startTask,
+        trackTaskSuccess = ::completeTask,
+        trackTaskFail = ::failTask
+    )
+
+    private val roadCoordinator = RoadInspectionCoordinator(
+        app = application,
+        scope = viewModelScope,
+        repository = roadRepository,
+        dao = database.roadInspectionDao(),
+        scanRepository = scanRepository,
+        aiRepository = aiRepository,
+        locationTracker = locationTracker,
         isOnlineProvider = { _liveState.value.isOnline },
         prefsProvider = { preferences.value },
         trackTaskStart = ::startTask,
@@ -138,12 +217,17 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     val videoState: StateFlow<VideoModuleUiState> = mediaCoordinator.videoState.asStateFlow()
     val ocrState: StateFlow<OcrModuleUiState> = mediaCoordinator.ocrState.asStateFlow()
     val uploadState: StateFlow<UploadModuleUiState> = mediaCoordinator.uploadState.asStateFlow()
+    val roadState: StateFlow<RoadScanUiState> = roadCoordinator.roadState
 
     init {
+        refreshOfflineCapabilities()
         viewModelScope.launch {
             connectivityMonitor.snapshot.collect { net ->
+                val mode = preferences.value.aiProcessingMode
                 _liveState.update { current ->
                     val status = when {
+                        mode == AiProcessingMode.OFFLINE_ONLY -> OnlineServiceStatus.OFFLINE_ACTIVE
+                        !net.isConnected && mode == AiProcessingMode.AUTO -> OnlineServiceStatus.OFFLINE_ACTIVE
                         !net.isConnected -> OnlineServiceStatus.INTERNET_DISCONNECTED
                         current.serviceStatus == OnlineServiceStatus.AI_PROCESSING -> OnlineServiceStatus.AI_PROCESSING
                         current.detectedObjects.isNotEmpty() && !current.isLivePaused -> OnlineServiceStatus.DETECTION_ACTIVE
@@ -151,24 +235,40 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                     }
                     current.copy(isOnline = net.isConnected, serviceStatus = status)
                 }
-                if (!net.isConnected) {
-                    activeLiveJob?.cancel()
+                if (net.isConnected) {
+                    roadCoordinator.syncPendingOfflineRecords()
                 }
             }
         }
         viewModelScope.launch {
             preferences.collect { prefs ->
-                _liveState.update {
-                    it.copy(
+                _liveState.update { current ->
+                    val status = when {
+                        prefs.aiProcessingMode == AiProcessingMode.OFFLINE_ONLY -> OnlineServiceStatus.OFFLINE_ACTIVE
+                        !current.isOnline && prefs.aiProcessingMode == AiProcessingMode.AUTO -> OnlineServiceStatus.OFFLINE_ACTIVE
+                        !current.isOnline -> OnlineServiceStatus.INTERNET_DISCONNECTED
+                        current.detectedObjects.isNotEmpty() && !current.isLivePaused -> OnlineServiceStatus.DETECTION_ACTIVE
+                        else -> OnlineServiceStatus.ONLINE
+                    }
+                    current.copy(
                         isCameraEnabled = prefs.cameraPreviewEnabled,
-                        preferFrontCamera = prefs.preferFrontCamera
+                        preferFrontCamera = prefs.preferFrontCamera,
+                        serviceStatus = status
                     )
                 }
+                roadCoordinator.syncPreferences(prefs)
             }
         }
     }
 
-    // --- Live Vision & Tracking ---
+    fun refreshOfflineCapabilities() {
+        viewModelScope.launch {
+            val status = offlineCoordinator.capabilityStatus()
+            _liveState.update { it.copy(offlineCapabilities = status) }
+        }
+    }
+
+    // --- Live Vision, Offline Routing & Authorized Face Recognition ---
 
     fun toggleCameraEnabled() {
         val next = !_liveState.value.isCameraEnabled
@@ -178,10 +278,12 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
 
     fun toggleLivePaused() {
         val next = !_liveState.value.isLivePaused
+        val mode = preferences.value.aiProcessingMode
         _liveState.update {
             it.copy(
                 isLivePaused = next,
                 serviceStatus = when {
+                    mode == AiProcessingMode.OFFLINE_ONLY || (!it.isOnline && mode == AiProcessingMode.AUTO) -> OnlineServiceStatus.OFFLINE_ACTIVE
                     !it.isOnline -> OnlineServiceStatus.INTERNET_DISCONNECTED
                     next -> OnlineServiceStatus.ONLINE
                     it.detectedObjects.isNotEmpty() -> OnlineServiceStatus.DETECTION_ACTIVE
@@ -208,72 +310,125 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun processLiveFrame(bitmap: Bitmap) {
         val current = _liveState.value
         val prefs = preferences.value
-        if (!current.isOnline || current.isLivePaused || !prefs.cloudDataConsent) return
+        if (current.isLivePaused) return
         if (activeLiveJob?.isActive == true) return
 
+        val runOffline = prefs.aiProcessingMode == AiProcessingMode.OFFLINE_ONLY ||
+            (prefs.aiProcessingMode == AiProcessingMode.AUTO && (!current.isOnline || !prefs.cloudDataConsent))
+
+        if (!runOffline && (!current.isOnline || !prefs.cloudDataConsent)) return
+
         activeLiveJob = viewModelScope.launch {
-            val taskId = startTask("Live Scene Recognition", "Sending sampled frame to Gemini Vision") {
+            val taskId = startTask(
+                if (runOffline) "Offline Live Detection" else "Live Scene Recognition",
+                if (runOffline) "Running LiteRT COCO-SSD v1 + ML Kit locally" else "Sending sampled frame to Gemini Vision"
+            ) {
                 processLiveFrame(bitmap)
             }
             _liveState.update {
                 it.copy(
                     latestFrameBitmap = bitmap,
-                    serviceStatus = OnlineServiceStatus.AI_PROCESSING,
+                    serviceStatus = if (runOffline) OnlineServiceStatus.OFFLINE_ACTIVE else OnlineServiceStatus.AI_PROCESSING,
                     lastError = null
                 )
             }
             try {
-                val payload = aiRepository.detectLiveSceneObjects(
-                    bitmap = bitmap,
-                    confidenceThreshold = prefs.confidenceThreshold,
-                    responseDetail = prefs.responseDetail,
-                    includePersonPresentation = current.counting.personPresentationEstimateEnabled,
-                    focusHint = current.activeFocusHint
-                )
+                val enrolled = enrolledFaces.value
+                val (scene, rawDetections, faceInfos, execMeta) = if (runOffline) {
+                    val offlineRes = offlineCoordinator.analyzeLiveScene(
+                        bitmap = bitmap,
+                        confidenceThreshold = prefs.confidenceThreshold,
+                        faceConsentEnabled = prefs.faceRecognitionConsent,
+                        enrolledFaces = enrolled
+                    )
+                    val accel = offlineCoordinator.cocoDetector.activeAcceleratorLabel
+                    val meta = AiExecutionMetadata(
+                        providerName = "On-Device Offline AI",
+                        modelName = "LiteRT COCO-SSD v1 + ML Kit",
+                        isOffline = true,
+                        usedFallback = false,
+                        workersAiStatus = "Not Configured",
+                        acceleratorLabel = accel
+                    )
+                    listOf(offlineRes.scene, offlineRes.rawDetections, offlineRes.detectedFaces, meta)
+                } else {
+                    val payload = aiRepository.detectLiveSceneObjects(
+                        bitmap = bitmap,
+                        confidenceThreshold = prefs.confidenceThreshold,
+                        responseDetail = prefs.responseDetail,
+                        includePersonPresentation = current.counting.personPresentationEstimateEnabled,
+                        focusHint = current.activeFocusHint
+                    )
+                    val localFaces = if (prefs.faceRecognitionConsent) {
+                        OfflineFaceEngine.detectFaces(bitmap, enrolled, allowEnrolledMatching = true)
+                    } else {
+                        emptyList()
+                    }
+                    val merged = payload.detections.toMutableList()
+                    localFaces.forEach { f ->
+                        if (f.isAuthorizedEnrolledMatch && !f.enrolledIdentityName.isNullOrBlank()) {
+                            merged.add(
+                                com.example.model.RawDetection(
+                                    label = "${f.enrolledIdentityName} (Enrolled)",
+                                    category = ObjectCategory.FACE,
+                                    confidence = f.matchSimilarity ?: 0.90f,
+                                    box = f.box,
+                                    notes = "Consent-based local face match"
+                                )
+                            )
+                        }
+                    }
+                    listOf(payload.scene, merged, localFaces, aiRepository.lastExecutionMetadata.value)
+                }
+
+                @Suppress("UNCHECKED_CAST")
+                val typedScene = scene as com.example.model.SceneUnderstandingSnapshot
+                @Suppress("UNCHECKED_CAST")
+                val typedRaw = rawDetections as List<com.example.model.RawDetection>
+                @Suppress("UNCHECKED_CAST")
+                val typedFaces = faceInfos as List<DetectedFaceInfo>
+                val typedMeta = execMeta as AiExecutionMetadata
+
                 val now = System.currentTimeMillis()
                 val analyzed = trackingEngine.updateTracks(
-                    detections = payload.detections,
+                    detections = typedRaw,
                     timestampMs = now,
                     calibration = current.calibration,
                     speedDistanceAnalyzer = speedDistanceAnalyzer
                 )
                 val countingSnap = countingEngine.processDetections(analyzed, now)
+                val spatialObjects = Spatial3DEngine.buildSpatialScene(analyzed)
 
                 _liveState.update {
                     it.copy(
                         detectedObjects = analyzed,
-                        scene = payload.scene,
+                        detectedFaces = typedFaces,
+                        spatial3DObjects = spatialObjects,
+                        scene = typedScene,
                         counting = countingSnap,
-                        serviceStatus = if (analyzed.isNotEmpty()) {
-                            OnlineServiceStatus.DETECTION_ACTIVE
-                        } else {
-                            OnlineServiceStatus.ONLINE
+                        executionMeta = typedMeta,
+                        offlineCapabilities = offlineCoordinator.capabilityStatus(),
+                        serviceStatus = when {
+                            typedMeta.isOffline -> OnlineServiceStatus.OFFLINE_ACTIVE
+                            analyzed.isNotEmpty() -> OnlineServiceStatus.DETECTION_ACTIVE
+                            else -> OnlineServiceStatus.ONLINE
                         }
                     )
                 }
-                completeTask(taskId, "Tracked ${analyzed.size} objects in ${payload.scene.sceneType}")
+                completeTask(taskId, "Tracked ${analyzed.size} objects (${typedMeta.modelName})")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: FirebaseConfigUnavailableException) {
                 val msg = e.message ?: "Firebase configuration error"
                 failTask(taskId, msg)
-                _liveState.update {
-                    it.copy(
-                        serviceStatus = OnlineServiceStatus.AI_SERVICE_UNAVAILABLE,
-                        lastError = msg
-                    )
-                }
+                _liveState.update { it.copy(serviceStatus = OnlineServiceStatus.AI_SERVICE_UNAVAILABLE, lastError = msg) }
             } catch (e: Exception) {
                 val msg = VisionMediaCoordinator.formatAiError(e)
                 Log.w(TAG, "Live frame AI error: $msg")
                 failTask(taskId, msg)
                 _liveState.update {
                     it.copy(
-                        serviceStatus = if (it.isOnline) {
-                            OnlineServiceStatus.AI_SERVICE_UNAVAILABLE
-                        } else {
-                            OnlineServiceStatus.INTERNET_DISCONNECTED
-                        },
+                        serviceStatus = if (it.isOnline) OnlineServiceStatus.AI_SERVICE_UNAVAILABLE else OnlineServiceStatus.INTERNET_DISCONNECTED,
                         lastError = msg
                     )
                 }
@@ -281,15 +436,36 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
+    fun enrollDetectedFace(face: DetectedFaceInfo, displayName: String) {
+        val cleanName = displayName.trim()
+        val frame = _liveState.value.latestFrameBitmap
+        if (cleanName.isEmpty() || face.landmarkSignatureJson.isBlank()) return
+        viewModelScope.launch {
+            val thumbPath = if (frame != null) {
+                val crop = ImageStorageHelper.cropNormalizedRegion(frame, face.box)
+                ImageStorageHelper.saveBitmapToEvidence(getApplication(), crop, "face_profile")
+            } else {
+                ""
+            }
+            scanRepository.enrollAuthorizedFace(
+                EnrolledFaceEntity(
+                    displayName = cleanName,
+                    landmarkSignatureJson = face.landmarkSignatureJson,
+                    thumbnailPath = thumbPath
+                )
+            )
+        }
+    }
+
+    fun deleteEnrolledFace(face: EnrolledFaceEntity) {
+        viewModelScope.launch { scanRepository.deleteEnrolledFace(face) }
+    }
+
     fun inspectDetectedObject(obj: DetectedObject) {
         val frame = _liveState.value.latestFrameBitmap
         val crop = frame?.let { ImageStorageHelper.cropNormalizedRegion(it, obj.box) }
         val isPlant = obj.category in setOf(
-            ObjectCategory.TREE,
-            ObjectCategory.FLOWER,
-            ObjectCategory.GRASS,
-            ObjectCategory.BUSH,
-            ObjectCategory.PLANT
+            ObjectCategory.TREE, ObjectCategory.FLOWER, ObjectCategory.GRASS, ObjectCategory.BUSH, ObjectCategory.PLANT
         )
         _liveState.update {
             it.copy(
@@ -297,23 +473,19 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                 selectedObjectCrop = crop,
                 selectedPlantDetail = null,
                 selectedOnlineMatches = emptyList(),
-                isLoadingPlantDetail = isPlant && it.isOnline,
-                isLoadingMatches = preferences.value.enableOnlineImageMatching && it.isOnline
+                isLoadingPlantDetail = isPlant && it.isOnline && preferences.value.aiProcessingMode != AiProcessingMode.OFFLINE_ONLY,
+                isLoadingMatches = preferences.value.enableOnlineImageMatching && it.isOnline && preferences.value.aiProcessingMode != AiProcessingMode.OFFLINE_ONLY
             )
         }
-        if (!_liveState.value.isOnline) return
+        if (!_liveState.value.isOnline || preferences.value.aiProcessingMode == AiProcessingMode.OFFLINE_ONLY) return
 
         viewModelScope.launch {
             var matchQuery = obj.speciesHint ?: obj.label
             if (isPlant && crop != null) {
                 runCatching { aiRepository.identifyPlantDetails(crop) }
                     .onSuccess { detail ->
-                        matchQuery = detail.scientificName.ifBlank {
-                            detail.possibleSpecies.ifBlank { detail.commonName }
-                        }
-                        _liveState.update {
-                            it.copy(selectedPlantDetail = detail, isLoadingPlantDetail = false)
-                        }
+                        matchQuery = detail.scientificName.ifBlank { detail.possibleSpecies.ifBlank { detail.commonName } }
+                        _liveState.update { it.copy(selectedPlantDetail = detail, isLoadingPlantDetail = false) }
                         if (preferences.value.saveReportsAutomatically) {
                             scanRepository.saveReport(
                                 category = ReportCategory.PLANT_IDENTIFICATION,
@@ -324,20 +496,15 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                             )
                         }
                     }
-                    .onFailure {
-                        _liveState.update { s -> s.copy(isLoadingPlantDetail = false) }
-                    }
+                    .onFailure { _liveState.update { s -> s.copy(isLoadingPlantDetail = false) } }
             } else {
                 _liveState.update { it.copy(isLoadingPlantDetail = false) }
             }
-
             if (preferences.value.enableOnlineImageMatching) {
                 val matches = runCatching {
                     imageMatchingService.searchOnlineReferences(matchQuery, preferBotanical = isPlant)
                 }.getOrDefault(emptyList())
-                _liveState.update {
-                    it.copy(selectedOnlineMatches = matches, isLoadingMatches = false)
-                }
+                _liveState.update { it.copy(selectedOnlineMatches = matches, isLoadingMatches = false) }
             } else {
                 _liveState.update { it.copy(isLoadingMatches = false) }
             }
@@ -347,15 +514,10 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun runManualMatchForSelectedObject() {
         val obj = _liveState.value.selectedObject ?: return
         val isPlant = obj.category in setOf(
-            ObjectCategory.TREE,
-            ObjectCategory.FLOWER,
-            ObjectCategory.GRASS,
-            ObjectCategory.BUSH,
-            ObjectCategory.PLANT
+            ObjectCategory.TREE, ObjectCategory.FLOWER, ObjectCategory.GRASS, ObjectCategory.BUSH, ObjectCategory.PLANT
         )
         val query = _liveState.value.selectedPlantDetail?.scientificName?.ifBlank { null }
-            ?: obj.speciesHint
-            ?: obj.label
+            ?: obj.speciesHint ?: obj.label
         _liveState.update { it.copy(isLoadingMatches = true) }
         viewModelScope.launch {
             val matches = runCatching {
@@ -368,21 +530,21 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun saveSelectedObjectAsEvidence() {
         val state = _liveState.value
         val obj = state.selectedObject ?: return
-        val bitmap = state.selectedObjectCrop ?: state.latestFrameBitmap ?: return
+        val fullFrame = state.latestFrameBitmap
+        val bitmap = state.selectedObjectCrop ?: fullFrame ?: return
         viewModelScope.launch {
-            val path = ImageStorageHelper.saveBitmapToEvidence(getApplication(), bitmap, "obj_${obj.trackingId}")
+            val origPath = fullFrame?.let { ImageStorageHelper.saveBitmapToEvidence(getApplication(), it, "obj_orig") }
+                ?: ImageStorageHelper.saveBitmapToEvidence(getApplication(), bitmap, "obj_orig")
+            val cropPath = ImageStorageHelper.saveBitmapToEvidence(getApplication(), bitmap, "obj_${obj.trackingId}")
             val isPlant = obj.category in setOf(
-                ObjectCategory.TREE,
-                ObjectCategory.FLOWER,
-                ObjectCategory.GRASS,
-                ObjectCategory.BUSH,
-                ObjectCategory.PLANT
+                ObjectCategory.TREE, ObjectCategory.FLOWER, ObjectCategory.GRASS, ObjectCategory.BUSH, ObjectCategory.PLANT
             )
             val category = if (isPlant) EvidenceCategory.PLANT_ID else EvidenceCategory.OBJECT_DETECTION
             scanRepository.saveEvidence(
                 title = "${obj.label} (${obj.trackingId})",
                 category = category,
-                filePath = path,
+                filePath = cropPath,
+                originalFilePath = origPath,
                 summary = "Confidence ${(obj.confidence * 100).toInt()}% · ${obj.positionLabel} · ${obj.distanceBand}",
                 reportDetails = buildString {
                     appendLine("Object: ${obj.label} (${obj.category.label})")
@@ -393,7 +555,12 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                         appendLine("Species: ${it.possibleSpecies} (${it.scientificName})")
                         appendLine("Family: ${it.plantFamily}")
                     }
-                }
+                },
+                detectedObjectsSummary = "${obj.label} (${(obj.confidence * 100).toInt()}%)",
+                confidenceSummary = "${(obj.confidence * 100).toInt()}%",
+                providerName = state.executionMeta.providerName,
+                modelName = state.executionMeta.modelName,
+                processingMode = preferences.value.aiProcessingMode.label
             )
         }
     }
@@ -445,6 +612,7 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                 appendLine("Zone Mode: ${snap.zoneMode.label}")
                 appendLine("Duplicate Prevention: ${snap.duplicatePreventionEnabled}")
                 appendLine("Unique Tracks Counted: ${snap.uniqueTracksCounted}")
+                appendLine("Virtual-Line Entries: ${snap.entriesCount} · Exits: ${snap.exitsCount}")
                 snap.selectedCategories.forEach { cat ->
                     appendLine("- ${cat.label}: ${snap.countsByCategory[cat] ?: 0}")
                 }
@@ -469,21 +637,20 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         _liveState.update { it.copy(calibration = profile) }
     }
 
-    // --- Coordinator Delegations ---
+    // --- Media Coordinator Delegations ---
 
     fun setPhotoOverlayMode(includeAi: Boolean) = mediaCoordinator.setPhotoOverlayMode(includeAi)
     fun updatePhotoNotes(notes: String) = mediaCoordinator.updatePhotoNotes(notes)
     fun clearPhotoEvidence() = mediaCoordinator.clearPhotoEvidence()
     fun processCapturedPhoto(bitmap: Bitmap) = mediaCoordinator.processCapturedPhoto(bitmap)
     fun saveCurrentPhotoEvidence(onSaved: () -> Unit) {
-        viewModelScope.launch {
-            if (mediaCoordinator.saveCurrentPhotoEvidence()) onSaved()
-        }
+        viewModelScope.launch { if (mediaCoordinator.saveCurrentPhotoEvidence()) onSaved() }
     }
 
     fun onVideoRecordingStarted() = mediaCoordinator.onVideoRecordingStarted()
     fun onVideoRecordingPaused(paused: Boolean) = mediaCoordinator.onVideoRecordingPaused(paused)
     fun onVideoSaved(path: String) = mediaCoordinator.onVideoSaved(path)
+    fun importVideoFromGallery(uri: Uri) = mediaCoordinator.importVideoFromGallery(uri)
     fun analyzeRecordedVideo(path: String) = mediaCoordinator.analyzeRecordedVideo(path)
 
     fun analyzeOcrBitmap(bitmap: Bitmap) = mediaCoordinator.analyzeOcrBitmap(bitmap)
@@ -499,25 +666,60 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun askSceneQuestion(question: String) =
         mediaCoordinator.askSceneQuestion(_liveState.value.latestFrameBitmap, _liveState.value.scene, question)
 
+    fun analyzeScenePickedUri(uri: Uri) {
+        viewModelScope.launch {
+            val bmp = ImageStorageHelper.loadScaledBitmapFromUri(getApplication(), uri) ?: return@launch
+            _liveState.update { it.copy(latestFrameBitmap = bmp) }
+            processLiveFrame(bmp)
+        }
+    }
+
     fun handleUploadedFile(uri: Uri) = mediaCoordinator.handleUploadedFile(uri)
+
+    // --- Road Scan AI & Complaint Center Delegations ---
+
+    fun setRoadScanEnabled(enabled: Boolean) = roadCoordinator.setRoadScanEnabled(enabled)
+    fun refreshRoadGpsBinding() = roadCoordinator.refreshGpsBindingIfPermitted()
+    fun startRoadTrip(title: String = "Road Inspection Trip") = roadCoordinator.startRoadTrip(title)
+    fun pauseRoadTrip() = roadCoordinator.pauseRoadTrip()
+    fun resumeRoadTrip() = roadCoordinator.resumeRoadTrip()
+    fun stopRoadTripAndCompile(generateComplaintIfAuto: Boolean = true) =
+        roadCoordinator.stopRoadTripAndCompile(generateComplaintIfAuto)
+    fun processRoadFrame(bitmap: Bitmap) = roadCoordinator.processRoadFrame(bitmap)
+    fun correctRoadDamage(damage: RoadDamageEntity, newType: RoadDamageType, markFalsePositive: Boolean) =
+        roadCoordinator.correctDamage(damage, newType, markFalsePositive)
+    fun deleteRoadDamage(id: Long) = roadCoordinator.deleteDamage(id)
+    fun submitComplaintViaApi(complaint: com.example.data.local.ComplaintEntity) =
+        roadCoordinator.submitComplaintViaApi(complaint)
+    fun confirmPortalSubmission(
+        complaint: com.example.data.local.ComplaintEntity,
+        officialRef: String,
+        status: ComplaintStatus
+    ) = roadCoordinator.confirmPortalSubmission(complaint, officialRef, status)
+    fun prepareManualComplaintForTrip(tripId: String) = roadCoordinator.prepareManualComplaintForTrip(tripId)
+    fun syncPendingRoadRecords(onDone: (Int) -> Unit = {}) = roadCoordinator.syncPendingOfflineRecords(onDone)
+    fun logVehicleDamage(
+        registrationNumber: String,
+        tyreDamage: String,
+        rimDamage: String,
+        suspensionDamage: String,
+        otherNotes: String,
+        claimAmount: Double,
+        photoUri: Uri?,
+        invoiceUri: Uri?
+    ) = roadCoordinator.logVehicleDamage(
+        registrationNumber, tyreDamage, rimDamage, suspensionDamage, otherNotes, claimAmount, photoUri, invoiceUri
+    )
+    fun recordVerifiedCompensation(amount: Double, reference: String, note: String) =
+        roadCoordinator.recordVerifiedCompensation(amount, reference, note)
+    fun exportDatabaseBackupJson(onUriReady: (Uri) -> Unit) = roadCoordinator.exportBackupJson(onUriReady)
 
     // --- Evidence & Reports Management ---
 
-    fun renameEvidence(id: Long, title: String) {
-        viewModelScope.launch { scanRepository.renameEvidence(id, title) }
-    }
-
-    fun updateEvidenceNotes(id: Long, notes: String) {
-        viewModelScope.launch { scanRepository.updateEvidenceNotes(id, notes) }
-    }
-
-    fun deleteEvidence(item: EvidenceEntity) {
-        viewModelScope.launch { scanRepository.deleteEvidence(item) }
-    }
-
-    fun deleteReport(id: Long) {
-        viewModelScope.launch { scanRepository.deleteReport(id) }
-    }
+    fun renameEvidence(id: Long, title: String) = viewModelScope.launch { scanRepository.renameEvidence(id, title) }
+    fun updateEvidenceNotes(id: Long, notes: String) = viewModelScope.launch { scanRepository.updateEvidenceNotes(id, notes) }
+    fun deleteEvidence(item: EvidenceEntity) = viewModelScope.launch { scanRepository.deleteEvidence(item) }
+    fun deleteReport(id: Long) = viewModelScope.launch { scanRepository.deleteReport(id) }
 
     // --- Processing Center ---
 
@@ -525,41 +727,23 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         val id = "task_${System.currentTimeMillis()}_${(100..999).random()}"
         retryRegistry[id] = retryBlock
         val task = ProcessingTask(id = id, title = title, stageDescription = stage, state = TaskState.RUNNING)
-        _processingState.update { state ->
-            state.copy(tasks = (listOf(task) + state.tasks).take(40))
-        }
+        _processingState.update { state -> state.copy(tasks = (listOf(task) + state.tasks).take(40)) }
         return id
     }
 
     private fun completeTask(id: String, stage: String) {
         _processingState.update { state ->
-            state.copy(
-                tasks = state.tasks.map {
-                    if (it.id == id) {
-                        it.copy(
-                            state = TaskState.COMPLETED,
-                            stageDescription = stage,
-                            completedAtMillis = System.currentTimeMillis()
-                        )
-                    } else it
-                }
-            )
+            state.copy(tasks = state.tasks.map {
+                if (it.id == id) it.copy(state = TaskState.COMPLETED, stageDescription = stage, completedAtMillis = System.currentTimeMillis()) else it
+            })
         }
     }
 
     private fun failTask(id: String, error: String) {
         _processingState.update { state ->
-            state.copy(
-                tasks = state.tasks.map {
-                    if (it.id == id) {
-                        it.copy(
-                            state = TaskState.FAILED,
-                            errorMessage = error,
-                            completedAtMillis = System.currentTimeMillis()
-                        )
-                    } else it
-                }
-            )
+            state.copy(tasks = state.tasks.map {
+                if (it.id == id) it.copy(state = TaskState.FAILED, errorMessage = error, completedAtMillis = System.currentTimeMillis()) else it
+            })
         }
     }
 
@@ -569,37 +753,23 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     fun clearCompletedTasks() {
-        _processingState.update { state ->
-            state.copy(tasks = state.tasks.filter { it.state == TaskState.RUNNING })
-        }
+        _processingState.update { state -> state.copy(tasks = state.tasks.filter { it.state == TaskState.RUNNING }) }
     }
 
-    // --- Existing Scanner, Vault & Compare Workflows ---
+    // --- Scanner, Vault & Compare Workflows ---
 
-    fun selectMode(mode: VisionMode) {
-        _scannerState.update { it.copy(selectedMode = mode, activePresetTitle = null) }
-    }
-
-    fun updateCustomPrompt(prompt: String) {
-        _scannerState.update { it.copy(customPrompt = prompt) }
-    }
+    fun selectMode(mode: VisionMode) = _scannerState.update { it.copy(selectedMode = mode, activePresetTitle = null) }
+    fun updateCustomPrompt(prompt: String) = _scannerState.update { it.copy(customPrompt = prompt) }
 
     fun applyPreset(preset: VisionPreset) {
         activeScanJob?.cancel()
-        _scannerState.value = ScannerUiState(
-            selectedMode = preset.mode,
-            customPrompt = preset.prompt,
-            activePresetTitle = preset.title
-        )
+        _scannerState.value = ScannerUiState(selectedMode = preset.mode, customPrompt = preset.prompt, activePresetTitle = preset.title)
     }
 
     fun clearScannerSession() {
         activeScanJob?.cancel()
         _scannerState.update {
-            ScannerUiState(
-                selectedMode = it.selectedMode,
-                customPrompt = if (it.selectedMode == VisionMode.CUSTOM) it.customPrompt else ""
-            )
+            ScannerUiState(selectedMode = it.selectedMode, customPrompt = if (it.selectedMode == VisionMode.CUSTOM) it.customPrompt else "")
         }
     }
 
@@ -608,19 +778,11 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun analyzePickedImageUri(uri: Uri) {
         viewModelScope.launch {
             _scannerState.update {
-                it.copy(
-                    status = AnalysisStatus.Analyzing(0),
-                    followUpTurns = emptyList(),
-                    followUpError = null,
-                    savedRecordId = null,
-                    isSavedToVault = false
-                )
+                it.copy(status = AnalysisStatus.Analyzing(0), followUpTurns = emptyList(), followUpError = null, savedRecordId = null, isSavedToVault = false)
             }
             val bitmap = ImageStorageHelper.loadScaledBitmapFromUri(getApplication(), uri)
             if (bitmap == null) {
-                _scannerState.update {
-                    it.copy(status = AnalysisStatus.Error("Unable to decode the selected image."))
-                }
+                _scannerState.update { it.copy(status = AnalysisStatus.Error("Unable to decode the selected image.")) }
                 return@launch
             }
             runVisionAnalysis(bitmap)
@@ -633,12 +795,13 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     }
 
     private fun runVisionAnalysis(bitmap: Bitmap) {
-        if (!_liveState.value.isOnline) {
+        val prefs = preferences.value
+        val runOffline = prefs.aiProcessingMode == AiProcessingMode.OFFLINE_ONLY ||
+            (prefs.aiProcessingMode == AiProcessingMode.AUTO && (!_liveState.value.isOnline || !prefs.cloudDataConsent))
+
+        if (!runOffline && !_liveState.value.isOnline) {
             _scannerState.update {
-                it.copy(
-                    capturedBitmap = bitmap,
-                    status = AnalysisStatus.Error("Internet disconnected. Online vision analysis requires internet.")
-                )
+                it.copy(capturedBitmap = bitmap, status = AnalysisStatus.Error("Internet disconnected. Switch AI Mode to Auto or Offline Only."))
             }
             return
         }
@@ -647,36 +810,44 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         val promptSnapshot = _scannerState.value.customPrompt
 
         activeScanJob = viewModelScope.launch {
-            val taskId = startTask("Image Analysis (${currentMode.label})", "Running Gemini Vision inspection") {
+            val taskId = startTask(
+                "Image Analysis (${currentMode.label})",
+                if (runOffline) "Running LiteRT + ML Kit offline inspection" else "Running Gemini Vision inspection"
+            ) {
                 runVisionAnalysis(bitmap)
             }
             _scannerState.update {
                 it.copy(
-                    capturedBitmap = bitmap,
-                    savedImagePath = null,
-                    savedRecordId = null,
-                    isSavedToVault = false,
-                    status = AnalysisStatus.Analyzing(0),
-                    followUpTurns = emptyList(),
-                    followUpError = null
+                    capturedBitmap = bitmap, savedImagePath = null, savedRecordId = null, isSavedToVault = false,
+                    status = AnalysisStatus.Analyzing(0), followUpTurns = emptyList(), followUpError = null
                 )
             }
             try {
-                val result = aiRepository.analyzeImage(
-                    bitmap = bitmap,
-                    mode = currentMode,
-                    customPrompt = promptSnapshot,
-                    onCharCountProgress = { chars ->
-                        _scannerState.update { state ->
-                            if (state.status is AnalysisStatus.Analyzing) {
-                                state.copy(status = AnalysisStatus.Analyzing(chars))
-                            } else state
+                val (result, meta) = if (runOffline) {
+                    offlineCoordinator.analyzeStillImageOffline(bitmap, currentMode, prefs.confidenceThreshold) to
+                        AiExecutionMetadata(
+                            providerName = "On-Device Offline AI",
+                            modelName = "LiteRT COCO-SSD v1 + ML Kit",
+                            isOffline = true,
+                            usedFallback = false,
+                            workersAiStatus = "Not Configured",
+                            acceleratorLabel = offlineCoordinator.cocoDetector.activeAcceleratorLabel
+                        )
+                } else {
+                    aiRepository.analyzeImage(
+                        bitmap = bitmap,
+                        mode = currentMode,
+                        customPrompt = promptSnapshot,
+                        onCharCountProgress = { chars ->
+                            _scannerState.update { state ->
+                                if (state.status is AnalysisStatus.Analyzing) state.copy(status = AnalysisStatus.Analyzing(chars)) else state
+                            }
                         }
-                    }
-                )
+                    ) to aiRepository.lastExecutionMetadata.value
+                }
                 var savedId: Long? = null
                 var imagePath: String? = null
-                if (preferences.value.autoSaveVault) {
+                if (prefs.autoSaveVault) {
                     imagePath = ImageStorageHelper.saveBitmapToVault(getApplication(), bitmap)
                     val record = ScanRecord.fromAnalysisResult(
                         result = result,
@@ -691,10 +862,11 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                         status = AnalysisStatus.Success(result),
                         savedImagePath = imagePath,
                         savedRecordId = savedId,
-                        isSavedToVault = savedId != null
+                        isSavedToVault = savedId != null,
+                        executionMeta = meta
                     )
                 }
-                completeTask(taskId, "Analyzed: ${result.title}")
+                completeTask(taskId, "Analyzed (${meta.modelName}): ${result.title}")
             } catch (e: TimeoutCancellationException) {
                 val msg = "Vision analysis timed out. Please retry."
                 failTask(taskId, msg)
@@ -749,11 +921,9 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
             try {
                 val reply = aiRepository.sendFollowUpStream(bitmap, analysis, priorTurns, trimmed) { partial ->
                     _scannerState.update { current ->
-                        current.copy(
-                            followUpTurns = current.followUpTurns.map { t ->
-                                if (t.id == assistantTurnId) t.copy(text = partial, isStreaming = true) else t
-                            }
-                        )
+                        current.copy(followUpTurns = current.followUpTurns.map { t ->
+                            if (t.id == assistantTurnId) t.copy(text = partial, isStreaming = true) else t
+                        })
                     }
                 }
                 _scannerState.update { current ->
@@ -803,48 +973,28 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
                 val reply = aiRepository.sendFollowUpStream(bitmap, record.toAnalysisResult(), priorTurns, trimmed) { partial ->
                     _detailChatByScanId.update { map ->
                         val cur = map[record.id] ?: DetailChatState()
-                        map + (record.id to cur.copy(
-                            turns = cur.turns.map { t -> if (t.id == assistantTurnId) t.copy(text = partial) else t }
-                        ))
+                        map + (record.id to cur.copy(turns = cur.turns.map { t -> if (t.id == assistantTurnId) t.copy(text = partial) else t }))
                     }
                 }
                 _detailChatByScanId.update { map ->
                     val cur = map[record.id] ?: DetailChatState()
-                    map + (record.id to cur.copy(
-                        turns = cur.turns.map { t -> if (t.id == assistantTurnId) t.copy(text = reply, isStreaming = false) else t },
-                        isLoading = false
-                    ))
+                    map + (record.id to cur.copy(turns = cur.turns.map { t -> if (t.id == assistantTurnId) t.copy(text = reply, isStreaming = false) else t }, isLoading = false))
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 _detailChatByScanId.update { map ->
                     val cur = map[record.id] ?: DetailChatState()
-                    map + (record.id to cur.copy(
-                        turns = cur.turns.filterNot { it.id == assistantTurnId },
-                        isLoading = false,
-                        error = VisionMediaCoordinator.formatAiError(e)
-                    ))
+                    map + (record.id to cur.copy(turns = cur.turns.filterNot { it.id == assistantTurnId }, isLoading = false, error = VisionMediaCoordinator.formatAiError(e)))
                 }
             }
         }
     }
 
-    fun updateVaultQuery(query: String) {
-        _vaultQuery.value = query
-    }
-
-    fun updateVaultModeFilter(mode: VisionMode?) {
-        _vaultModeFilter.value = mode
-    }
-
-    fun toggleStarred(record: ScanRecord) {
-        viewModelScope.launch { scanRepository.toggleStarred(record.id, record.isStarred) }
-    }
-
-    fun deleteScan(record: ScanRecord) {
-        viewModelScope.launch { scanRepository.deleteScan(record) }
-    }
+    fun updateVaultQuery(query: String) { _vaultQuery.value = query }
+    fun updateVaultModeFilter(mode: VisionMode?) { _vaultModeFilter.value = mode }
+    fun toggleStarred(record: ScanRecord) = viewModelScope.launch { scanRepository.toggleStarred(record.id, record.isStarred) }
+    fun deleteScan(record: ScanRecord) = viewModelScope.launch { scanRepository.deleteScan(record) }
 
     fun setCompareImageUri(slot: Int, uri: Uri) {
         viewModelScope.launch {
@@ -860,9 +1010,7 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
         }
     }
 
-    fun updateComparePrompt(prompt: String) {
-        _compareState.update { it.copy(prompt = prompt) }
-    }
+    fun updateComparePrompt(prompt: String) = _compareState.update { it.copy(prompt = prompt) }
 
     fun runImageComparison() {
         val state = _compareState.value
@@ -902,14 +1050,20 @@ class UltraVisionViewModel(application: Application) : AndroidViewModel(applicat
     fun setConfidenceThreshold(value: Float) = viewModelScope.launch { scanRepository.setConfidenceThreshold(value) }
     fun setFrameIntervalMs(ms: Int) = viewModelScope.launch { scanRepository.setFrameIntervalMs(ms) }
     fun setResponseDetail(detail: AiResponseDetail) = viewModelScope.launch { scanRepository.setResponseDetail(detail) }
+    fun setAiProcessingMode(mode: AiProcessingMode) = viewModelScope.launch { scanRepository.setAiProcessingMode(mode) }
     fun setEnableOnlineImageMatching(enabled: Boolean) = viewModelScope.launch { scanRepository.setEnableOnlineImageMatching(enabled) }
     fun setCloudDataConsent(enabled: Boolean) = viewModelScope.launch { scanRepository.setCloudDataConsent(enabled) }
     fun setFaceRecognitionConsent(enabled: Boolean) = viewModelScope.launch { scanRepository.setFaceRecognitionConsent(enabled) }
     fun setThemeMode(mode: AppThemeMode) = viewModelScope.launch { scanRepository.setThemeMode(mode) }
     fun setNotificationsEnabled(enabled: Boolean) = viewModelScope.launch { scanRepository.setNotificationsEnabled(enabled) }
+    fun setRoadTripMajorOnly(enabled: Boolean) = viewModelScope.launch { scanRepository.setRoadTripMajorOnly(enabled) }
+    fun setAutoGovernmentComplaint(enabled: Boolean) = viewModelScope.launch { scanRepository.setAutoGovernmentComplaint(enabled) }
+    fun setVerifiedComplaintApiUrl(url: String) = viewModelScope.launch { scanRepository.setVerifiedComplaintApiUrl(url) }
 
     override fun onCleared() {
         super.onCleared()
         connectivityMonitor.unregister()
+        roadCoordinator.shutdown()
+        offlineCoordinator.close()
     }
 }

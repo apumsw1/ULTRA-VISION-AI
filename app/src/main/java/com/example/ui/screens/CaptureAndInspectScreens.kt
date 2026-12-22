@@ -40,6 +40,7 @@ import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.Stop
 import androidx.compose.material.icons.outlined.UploadFile
 import androidx.compose.material.icons.outlined.Videocam
+import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -47,6 +48,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -75,8 +77,7 @@ import androidx.core.content.ContextCompat
 import com.example.data.local.EvidenceEntity
 import com.example.data.local.ImageStorageHelper
 import com.example.data.repository.VisionPreferences
-import com.example.model.DetectedObject
-import com.example.model.EvidenceCategory
+import com.example.ui.components.AiExecutionTelemetryBar
 import com.example.ui.components.CameraActionBridge
 import com.example.ui.components.DedicatedTopBar
 import com.example.ui.components.EmbeddedVisionCameraPanel
@@ -137,6 +138,12 @@ fun PhotoEvidenceScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AiExecutionTelemetryBar(
+                meta = photoState.executionMeta,
+                processingMode = preferences.aiProcessingMode,
+                resolutionLabel = preferences.cameraResolutionLabel
+            )
+
             // Mode selector: AI Evidence Photo vs Clean Photo (independent of Video)
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 FilterChip(
@@ -184,6 +191,7 @@ fun PhotoEvidenceScreen(
                     onCameraStatusChanged = onCameraStatusChanged,
                     onShowMessage = onShowMessage,
                     compactControls = false,
+                    resolutionLabel = preferences.cameraResolutionLabel,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(250.dp)
@@ -210,7 +218,7 @@ fun PhotoEvidenceScreen(
                         },
                         modifier = Modifier.testTag("photo_evidence_gallery_btn")
                     ) {
-                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Outlined.PhotoLibrary, contentDescription = "Pick photo from gallery", modifier = Modifier.size(18.dp))
                     }
                 }
             } else {
@@ -229,6 +237,14 @@ fun PhotoEvidenceScreen(
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                         Text("Detecting objects and generating AI evidence overlays…", style = MaterialTheme.typography.bodySmall)
                     }
+                }
+
+                if (photoState.capturedObjects.isNotEmpty()) {
+                    Text(
+                        text = "Detected Objects (${photoState.capturedObjects.size}) · Original & Annotated copies preserved on save",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
 
                 if (photoState.reportSummary.isNotBlank()) {
@@ -309,6 +325,7 @@ fun VideoRecordingScreen(
     onVideoStarted: () -> Unit,
     onVideoPaused: (Boolean) -> Unit,
     onVideoRecorded: (String) -> Unit,
+    onImportVideoUri: (Uri) -> Unit = {},
     onAnalyzeVideo: (String) -> Unit,
     onDeleteVideo: (EvidenceEntity) -> Unit,
     onShowMessage: (String) -> Unit
@@ -324,6 +341,9 @@ fun VideoRecordingScreen(
         hasAudioPerm = granted
         onShowMessage(if (granted) "Microphone enabled for video recording." else "Recording video without audio track.")
     }
+    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) onImportVideoUri(uri)
+    }
     var selectedPlaybackPath by remember(videoState.latestVideoPath) { mutableStateOf(videoState.latestVideoPath) }
 
     Column(
@@ -331,7 +351,7 @@ fun VideoRecordingScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        DedicatedTopBar(title = "Video Recording", status = liveState.serviceStatus, onBack = onBack)
+        DedicatedTopBar(title = "Video Recording & Tracking", status = liveState.serviceStatus, onBack = onBack)
 
         Column(
             modifier = Modifier
@@ -340,6 +360,12 @@ fun VideoRecordingScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AiExecutionTelemetryBar(
+                meta = videoState.executionMeta,
+                processingMode = preferences.aiProcessingMode,
+                resolutionLabel = preferences.cameraResolutionLabel
+            )
+
             if (!hasAudioPerm) {
                 OutlinedButton(
                     onClick = { audioPermLauncher.launch(Manifest.permission.RECORD_AUDIO) },
@@ -370,7 +396,9 @@ fun VideoRecordingScreen(
                 onTogglePause = {},
                 onSwitchCamera = onSwitchCamera,
                 onRequestPermission = onRequestPermission,
-                onPickFromGallery = {},
+                onPickFromGallery = {
+                    videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                },
                 onLiveFrameCaptured = {},
                 onObjectTapped = {},
                 onVideoRecordingStarted = onVideoStarted,
@@ -379,6 +407,7 @@ fun VideoRecordingScreen(
                 onCameraStatusChanged = onCameraStatusChanged,
                 onShowMessage = onShowMessage,
                 compactControls = true,
+                resolutionLabel = preferences.cameraResolutionLabel,
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(240.dp)
@@ -398,8 +427,20 @@ fun VideoRecordingScreen(
                             .testTag("video_start_btn")
                     ) {
                         Icon(Icons.Outlined.Videocam, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Start Recording")
+                        Spacer(Modifier.width(4.dp))
+                        Text("Record")
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("video_pick_gallery_btn")
+                    ) {
+                        Icon(Icons.Outlined.VideoLibrary, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Pick Video")
                     }
                 } else {
                     OutlinedButton(
@@ -462,7 +503,7 @@ fun VideoRecordingScreen(
                 ) {
                     Icon(Icons.Outlined.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(if (videoState.isAnalyzingVideo) "Analyzing Key Frames…" else "Run AI Frame Analysis on Video")
+                    Text(if (videoState.isAnalyzingVideo) "Analyzing Key Frames…" else "Run AI Frame Tracking & Summary")
                 }
             }
 
@@ -475,7 +516,7 @@ fun VideoRecordingScreen(
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
 
-            Text("Recorded Videos (${recordedVideos.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text("Recorded & Imported Videos (${recordedVideos.size})", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             recordedVideos.forEach { item ->
                 Card(colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)) {
                     Row(
@@ -489,11 +530,14 @@ fun VideoRecordingScreen(
                             Text(item.title, style = MaterialTheme.typography.titleSmall)
                             Text(item.summary, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
-                        Row {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
                             OutlinedButton(onClick = { selectedPlaybackPath = item.filePath }) {
                                 Text("Play")
                             }
-                            androidx.compose.material3.IconButton(onClick = { onDeleteVideo(item) }) {
+                            IconButton(
+                                onClick = { onDeleteVideo(item) },
+                                modifier = Modifier.size(48.dp)
+                            ) {
                                 Icon(Icons.Outlined.Delete, contentDescription = "Delete video")
                             }
                         }
@@ -508,8 +552,14 @@ fun VideoRecordingScreen(
 fun OcrScannerScreen(
     ocrState: OcrModuleUiState,
     liveState: LiveVisionUiState,
+    preferences: VisionPreferences,
+    hasCameraPermission: Boolean,
     cameraBridge: CameraActionBridge,
     onBack: () -> Unit,
+    onRequestPermission: () -> Unit,
+    onToggleCameraEnabled: () -> Unit,
+    onSwitchCamera: () -> Unit,
+    onCameraStatusChanged: (String) -> Unit,
     onCaptureOcrBitmap: (Bitmap) -> Unit,
     onPickOcrUri: (Uri) -> Unit,
     onShowMessage: (String) -> Unit
@@ -534,6 +584,48 @@ fun OcrScannerScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AiExecutionTelemetryBar(
+                meta = ocrState.executionMeta,
+                processingMode = preferences.aiProcessingMode,
+                resolutionLabel = preferences.cameraResolutionLabel
+            )
+
+            EmbeddedVisionCameraPanel(
+                isCameraEnabled = liveState.isCameraEnabled,
+                isLiveAnalysisPaused = true,
+                hasCameraPermission = hasCameraPermission,
+                preferFrontCamera = liveState.preferFrontCamera,
+                frameIntervalMs = preferences.frameIntervalMs,
+                showReticleGrid = preferences.showReticleGrid,
+                showOverlay = false,
+                detectedObjects = emptyList(),
+                countingZoneMode = liveState.counting.zoneMode,
+                isVideoMode = false,
+                isRecordingVideo = false,
+                isRecordingPaused = false,
+                recordingElapsedSec = 0L,
+                bridge = cameraBridge,
+                onToggleCameraEnabled = onToggleCameraEnabled,
+                onTogglePause = {},
+                onSwitchCamera = onSwitchCamera,
+                onRequestPermission = onRequestPermission,
+                onPickFromGallery = {
+                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                },
+                onLiveFrameCaptured = {},
+                onObjectTapped = {},
+                onVideoRecordingStarted = {},
+                onVideoRecordingPaused = {},
+                onVideoRecorded = {},
+                onCameraStatusChanged = onCameraStatusChanged,
+                onShowMessage = onShowMessage,
+                compactControls = false,
+                resolutionLabel = preferences.cameraResolutionLabel,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(215.dp)
+            )
+
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
                     onClick = {
@@ -548,7 +640,7 @@ fun OcrScannerScreen(
                 ) {
                     Icon(Icons.Outlined.PhotoCamera, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Scan Current Scene")
+                    Text("Scan Scene Text")
                 }
                 OutlinedButton(
                     onClick = {
@@ -571,7 +663,7 @@ fun OcrScannerScreen(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(180.dp)
+                        .height(170.dp)
                         .clip(RoundedCornerShape(14.dp))
                 )
             }
@@ -579,7 +671,7 @@ fun OcrScannerScreen(
             if (ocrState.isProcessing) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Text("Extracting printed text, signs, numbers & labels online…", style = MaterialTheme.typography.bodySmall)
+                    Text("Extracting printed text, signs, numbers & labels…", style = MaterialTheme.typography.bodySmall)
                 }
             }
             ocrState.error?.let {
@@ -633,6 +725,7 @@ fun OcrScannerScreen(
 fun FileUploadScreen(
     uploadState: UploadModuleUiState,
     liveState: LiveVisionUiState,
+    preferences: VisionPreferences,
     onBack: () -> Unit,
     onUploadSelected: (Uri) -> Unit
 ) {
@@ -645,7 +738,7 @@ fun FileUploadScreen(
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        DedicatedTopBar(title = "File Upload & Cloud Analysis", status = liveState.serviceStatus, onBack = onBack)
+        DedicatedTopBar(title = "File Upload & AI Analysis", status = liveState.serviceStatus, onBack = onBack)
 
         Column(
             modifier = Modifier
@@ -654,6 +747,12 @@ fun FileUploadScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            AiExecutionTelemetryBar(
+                meta = uploadState.executionMeta,
+                processingMode = preferences.aiProcessingMode,
+                resolutionLabel = preferences.cameraResolutionLabel
+            )
+
             Button(
                 onClick = { filePicker.launch(arrayOf("image/*", "video/*", "text/*")) },
                 modifier = Modifier
@@ -700,7 +799,7 @@ fun FileUploadScreen(
             if (uploadState.isProcessing) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)
-                    Text("Uploading & running online analysis…", style = MaterialTheme.typography.bodySmall)
+                    Text("Running AI media & document analysis…", style = MaterialTheme.typography.bodySmall)
                 }
             }
 
@@ -721,3 +820,4 @@ fun FileUploadScreen(
         }
     }
 }
+

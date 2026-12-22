@@ -24,9 +24,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Backup
 import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FolderSpecial
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Refresh
 import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material3.AlertDialog
@@ -61,10 +64,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.UltraVisionApplication
+import com.example.ai.offline.OfflineCapabilityStatus
 import com.example.data.local.EvidenceEntity
 import com.example.data.local.ImageStorageHelper
 import com.example.data.local.ReportEntity
 import com.example.data.repository.VisionPreferences
+import com.example.model.AiProcessingMode
 import com.example.model.AiResponseDetail
 import com.example.model.AppThemeMode
 import com.example.model.EvidenceCategory
@@ -84,7 +89,9 @@ fun EvidenceGalleryScreen(
     serviceStatus: OnlineServiceStatus,
     onBack: () -> Unit,
     onRenameEvidence: (Long, String) -> Unit,
+    onUpdateEvidenceNotes: (Long, String) -> Unit = { _, _ -> },
     onDeleteEvidence: (EvidenceEntity) -> Unit,
+    onOpenVault: () -> Unit = {},
     onShowMessage: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -97,7 +104,11 @@ fun EvidenceGalleryScreen(
     val filtered = evidenceList.filter { item ->
         val matchesCat = selectedCategory == null || item.categoryName == selectedCategory?.name
         val q = searchQuery.trim().lowercase()
-        val matchesQuery = q.isEmpty() || item.title.lowercase().contains(q) || item.summary.lowercase().contains(q)
+        val matchesQuery = q.isEmpty() ||
+            item.title.lowercase().contains(q) ||
+            item.summary.lowercase().contains(q) ||
+            item.detectedObjectsSummary.lowercase().contains(q) ||
+            item.notes.lowercase().contains(q)
         matchesCat && matchesQuery
     }
 
@@ -109,15 +120,29 @@ fun EvidenceGalleryScreen(
         DedicatedTopBar(title = "Old Files & Evidence Gallery", status = serviceStatus, onBack = onBack)
 
         Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(
-                value = searchQuery,
-                onValueChange = { searchQuery = it },
-                placeholder = { Text("Search evidence files…") },
-                singleLine = true,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("evidence_search_input")
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                OutlinedTextField(
+                    value = searchQuery,
+                    onValueChange = { searchQuery = it },
+                    placeholder = { Text("Search evidence & tags…") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("evidence_search_input")
+                )
+                OutlinedButton(
+                    onClick = onOpenVault,
+                    modifier = Modifier.testTag("evidence_open_vault_btn")
+                ) {
+                    Icon(Icons.Outlined.FolderSpecial, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Vault")
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -149,7 +174,7 @@ fun EvidenceGalleryScreen(
             ) {
                 Text("No saved files match this filter.", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Capture AI/Clean Photos, Record Video, run OCR, or Upload files to store evidence.",
+                    "Capture AI/Clean Photos, Road Hazards, Record Video, run OCR, or Upload files to store evidence.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -199,6 +224,13 @@ fun EvidenceGalleryScreen(
                                     overflow = TextOverflow.Ellipsis,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                if (item.modelName.isNotBlank()) {
+                                    Text(
+                                        text = "${item.providerName.ifBlank { "AI" }} · ${item.modelName}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.secondary
+                                    )
+                                }
                                 Text(
                                     text = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(item.createdAtMillis)),
                                     style = MaterialTheme.typography.labelSmall,
@@ -206,25 +238,31 @@ fun EvidenceGalleryScreen(
                                 )
                             }
                             Column {
-                                IconButton(onClick = {
-                                    renameTarget = item
-                                    renameText = item.title
-                                }) {
+                                IconButton(
+                                    onClick = {
+                                        renameTarget = item
+                                        renameText = item.title
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(Icons.Outlined.Edit, contentDescription = "Rename")
                                 }
-                                IconButton(onClick = {
-                                    val shareUri = ImageStorageHelper.createShareableUri(context, item.filePath)
-                                    if (shareUri != null) {
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = item.mimeType
-                                            putExtra(Intent.EXTRA_STREAM, shareUri)
-                                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                IconButton(
+                                    onClick = {
+                                        val shareUri = ImageStorageHelper.createShareableUri(context, item.filePath)
+                                        if (shareUri != null) {
+                                            val intent = Intent(Intent.ACTION_SEND).apply {
+                                                type = item.mimeType
+                                                putExtra(Intent.EXTRA_STREAM, shareUri)
+                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                            }
+                                            context.startActivity(Intent.createChooser(intent, "Share Evidence"))
+                                        } else {
+                                            onShowMessage("File unavailable on disk to share.")
                                         }
-                                        context.startActivity(Intent.createChooser(intent, "Share Evidence"))
-                                    } else {
-                                        onShowMessage("File unavailable to share.")
-                                    }
-                                }) {
+                                    },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(Icons.Outlined.Share, contentDescription = "Share")
                                 }
                             }
@@ -236,20 +274,42 @@ fun EvidenceGalleryScreen(
     }
 
     inspectItem?.let { item ->
+        var showOriginal by remember(item.id) { mutableStateOf(false) }
+        var notesDraft by remember(item.id) { mutableStateOf(item.notes) }
+        val hasOriginal = item.originalFilePath.isNotBlank() && File(item.originalFilePath).exists()
+        val activePath = if (showOriginal && hasOriginal) item.originalFilePath else item.filePath
+        val activeFile = File(activePath)
+
         AlertDialog(
             onDismissRequest = { inspectItem = null },
             title = { Text(item.title) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    val file = File(item.filePath)
-                    if (item.mimeType.startsWith("video/") && file.exists()) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (hasOriginal && item.mimeType.startsWith("image/")) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FilterChip(
+                                selected = !showOriginal,
+                                onClick = { showOriginal = false },
+                                label = { Text("Annotated") }
+                            )
+                            FilterChip(
+                                selected = showOriginal,
+                                onClick = { showOriginal = true },
+                                label = { Text("Original Clean") }
+                            )
+                        }
+                    }
+                    if (item.mimeType.startsWith("video/") && activeFile.exists()) {
                         AndroidView(
                             factory = { ctx ->
                                 VideoView(ctx).apply {
                                     val mc = MediaController(ctx)
                                     mc.setAnchorView(this)
                                     setMediaController(mc)
-                                    setVideoURI(Uri.fromFile(file))
+                                    setVideoURI(Uri.fromFile(activeFile))
                                     start()
                                 }
                             },
@@ -257,9 +317,9 @@ fun EvidenceGalleryScreen(
                                 .fillMaxWidth()
                                 .height(180.dp)
                         )
-                    } else if (file.exists() && item.mimeType.startsWith("image/")) {
+                    } else if (activeFile.exists() && item.mimeType.startsWith("image/")) {
                         AsyncImage(
-                            model = file,
+                            model = activeFile,
                             contentDescription = item.title,
                             contentScale = ContentScale.Crop,
                             modifier = Modifier
@@ -267,8 +327,49 @@ fun EvidenceGalleryScreen(
                                 .height(180.dp)
                                 .clip(RoundedCornerShape(12.dp))
                         )
+                    } else if (!activeFile.exists()) {
+                        Surface(
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = "Media file is missing from local storage (${activeFile.name}). Metadata preserved below.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.padding(10.dp)
+                            )
+                        }
+                    }
+
+                    if (item.detectedObjectsSummary.isNotBlank()) {
+                        Text("Detected Objects: ${item.detectedObjectsSummary}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                    }
+                    if (item.confidenceSummary.isNotBlank()) {
+                        Text("Confidence: ${item.confidenceSummary}", style = MaterialTheme.typography.labelSmall)
+                    }
+                    if (item.providerName.isNotBlank() || item.modelName.isNotBlank()) {
+                        Text(
+                            text = "Engine: ${item.providerName} · ${item.modelName} (${item.processingMode})",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.secondary
+                        )
                     }
                     Text(item.reportDetails.ifBlank { item.summary }, style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(
+                        value = notesDraft,
+                        onValueChange = { notesDraft = it },
+                        label = { Text("User Notes") },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (notesDraft != item.notes) {
+                        OutlinedButton(onClick = {
+                            onUpdateEvidenceNotes(item.id, notesDraft)
+                            onShowMessage("Notes updated.")
+                        }) {
+                            Text("Save Notes")
+                        }
+                    }
                 }
             },
             confirmButton = {
@@ -359,7 +460,7 @@ fun ReportsHistoryScreen(
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text("No reports recorded yet.", style = MaterialTheme.typography.titleMedium)
-                Text("Counting exports, plant IDs, OCR, photo evidence & video AI reviews appear here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("Counting exports, plant IDs, OCR, photo evidence & Road Inspection logs appear here.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         } else {
             LazyColumn(
@@ -386,7 +487,7 @@ fun ReportsHistoryScreen(
                             if (rep.sourceReferences.isNotBlank()) {
                                 Text("Sources: ${rep.sourceReferences}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                             }
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedButton(onClick = {
                                     val shareContent = "${rep.title}\n\n${rep.detailsBody}\n\nSources:\n${rep.sourceReferences}"
                                     val uri = ImageStorageHelper.writeReportShareFile(context, rep.title, shareContent)
@@ -405,7 +506,10 @@ fun ReportsHistoryScreen(
                                     Spacer(Modifier.width(4.dp))
                                     Text("Export")
                                 }
-                                IconButton(onClick = { onDeleteReport(rep.id) }) {
+                                IconButton(
+                                    onClick = { onDeleteReport(rep.id) },
+                                    modifier = Modifier.size(48.dp)
+                                ) {
                                     Icon(Icons.Outlined.Delete, contentDescription = "Delete report")
                                 }
                             }
@@ -494,6 +598,7 @@ fun ProcessingCenterScreen(
 fun SettingsScreen(
     preferences: VisionPreferences,
     serviceStatus: OnlineServiceStatus,
+    offlineCapabilities: OfflineCapabilityStatus? = null,
     onBack: () -> Unit,
     onToggleCameraPreview: (Boolean) -> Unit,
     onToggleFrontCamera: (Boolean) -> Unit,
@@ -503,15 +608,24 @@ fun SettingsScreen(
     onConfidenceThresholdChange: (Float) -> Unit,
     onFrameIntervalChange: (Int) -> Unit,
     onResponseDetailChange: (AiResponseDetail) -> Unit,
+    onSelectAiMode: (AiProcessingMode) -> Unit = {},
     onToggleOnlineMatching: (Boolean) -> Unit,
     onToggleSaveOriginal: (Boolean) -> Unit,
     onToggleSaveAnnotated: (Boolean) -> Unit,
     onToggleSaveReports: (Boolean) -> Unit,
     onToggleCloudConsent: (Boolean) -> Unit,
     onToggleFaceConsent: (Boolean) -> Unit,
+    onToggleRoadMajorOnly: (Boolean) -> Unit = {},
+    onToggleAutoGovComplaint: (Boolean) -> Unit = {},
+    onUpdateVerifiedApiUrl: (String) -> Unit = {},
+    onExportBackupJson: () -> Unit = {},
     onSetThemeMode: (AppThemeMode) -> Unit,
     onToggleNotifications: (Boolean) -> Unit
 ) {
+    var apiUrlInput by remember(preferences.verifiedComplaintApiUrl) {
+        mutableStateOf(preferences.verifiedComplaintApiUrl)
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -526,31 +640,51 @@ fun SettingsScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Firebase / Cloud Configuration Status Card
+            // Firebase & On-Device AI Status Card
             Card(
                 colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
                 shape = RoundedCornerShape(16.dp)
             ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("Online AI & Cloud Configuration", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Cloud & Offline AI Diagnostics", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                     Text(
                         text = if (UltraVisionApplication.isFirebaseConfigured) {
                             "Firebase AI Logic + App Check: Initialized & Connected"
                         } else {
-                            "Firebase Config Error: ${UltraVisionApplication.firebaseConfigError}"
+                            "Firebase Config Error: ${UltraVisionApplication.firebaseConfigError ?: "Not initialized"}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = if (UltraVisionApplication.isFirebaseConfigured) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
                     )
+                    offlineCapabilities?.let { cap ->
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Icon(Icons.Outlined.Memory, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                            Text(
+                                text = "Offline LiteRT COCO-SSD: ${if (cap.isCocoModelReady) "Ready (${cap.cocoClassCount} classes, ${cap.activeAccelerator})" else "Unavailable"} · ML Kit Face & OCR: Ready · Free RAM: ${cap.availableMemoryMb} MB",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        }
+                    }
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Outlined.CloudOff, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = "Firebase Storage & Firestore remote sync require external cloud bucket/Sign-In configuration; local Room + AppStorage remain active.",
+                            text = "Workers AI / External Municipal Gateway: Not Configured unless user provides verified endpoint below.",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                }
+            }
+
+            SettingsSectionTitle("AI Processing Mode")
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                AiProcessingMode.entries.forEach { mode ->
+                    FilterChip(
+                        selected = preferences.aiProcessingMode == mode,
+                        onClick = { onSelectAiMode(mode) },
+                        label = { Text("${mode.label} — ${mode.subtitle}", maxLines = 2) }
+                    )
                 }
             }
 
@@ -568,7 +702,7 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsSectionTitle("Online AI & Recognition")
+            SettingsSectionTitle("Vision & Recognition")
             SettingsSwitchRow("Show Detection Boxes Overlay", "Draw tracking boxes and IDs", preferences.showDetectionOverlay, onToggleOverlay)
             SettingsSwitchRow("Online Reference Image Matching", "Query iNaturalist & Wikipedia references", preferences.enableOnlineImageMatching, onToggleOnlineMatching)
             Text("Confidence Threshold: ${(preferences.confidenceThreshold * 100).toInt()}%", style = MaterialTheme.typography.labelMedium)
@@ -593,14 +727,50 @@ fun SettingsScreen(
                 }
             }
 
-            SettingsSectionTitle("Evidence & Reports")
+            SettingsSectionTitle("Road Inspection & Complaint Automation")
+            SettingsSwitchRow(
+                "Qualifying Major Damage Filter Only",
+                "Restrict official complaint inclusion to Medium/High/Critical qualifying damage",
+                preferences.roadTripMajorOnly,
+                onToggleRoadMajorOnly
+            )
+            SettingsSwitchRow(
+                "Auto-Prepare Government Complaint",
+                "Compile formal PDF & complaint package automatically when ending a Road Trip",
+                preferences.autoGovernmentComplaint,
+                onToggleAutoGovComplaint
+            )
+            OutlinedTextField(
+                value = apiUrlInput,
+                onValueChange = { apiUrlInput = it },
+                label = { Text("Verified Municipal Complaint API URL (HTTPS, Optional)") },
+                placeholder = { Text("https://api.municipality.gov/v1/road-complaints") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (apiUrlInput != preferences.verifiedComplaintApiUrl) {
+                OutlinedButton(onClick = { onUpdateVerifiedApiUrl(apiUrlInput.trim()) }) {
+                    Text("Save Verified Endpoint")
+                }
+            }
+
+            SettingsSectionTitle("Evidence, Privacy & Backup")
             SettingsSwitchRow("Keep Clean Original Photo Backup", "Save unannotated copy with AI Evidence", preferences.saveOriginalEvidence, onToggleSaveOriginal)
             SettingsSwitchRow("Include Annotated AI Overlay", "Render boxes onto AI Evidence photos", preferences.saveAnnotatedOverlay, onToggleSaveAnnotated)
             SettingsSwitchRow("Auto-Save Reports", "Log OCR, Plant ID & Evidence summaries", preferences.saveReportsAutomatically, onToggleSaveReports)
+            SettingsSwitchRow("Cloud Vision Processing Consent", "Allow sending frames to online Gemini Vision", preferences.cloudDataConsent, onToggleCloudConsent)
+            SettingsSwitchRow("Authorized Face Recognition Consent", "Allow on-device ML Kit face landmark matching", preferences.faceRecognitionConsent, onToggleFaceConsent)
 
-            SettingsSectionTitle("Privacy & Permissions")
-            SettingsSwitchRow("Cloud Vision Processing Consent", "Allow sending camera frames to online Gemini Vision", preferences.cloudDataConsent, onToggleCloudConsent)
-            SettingsSwitchRow("Consent-Based Face/Person Region Detection", "Enable face/person workspace without biometric ID", preferences.faceRecognitionConsent, onToggleFaceConsent)
+            Button(
+                onClick = onExportBackupJson,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_export_backup_btn")
+            ) {
+                Icon(Icons.Outlined.Backup, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(8.dp))
+                Text("Export Local Database Backup (JSON)")
+            }
 
             SettingsSectionTitle("Application")
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -646,3 +816,4 @@ private fun SettingsSwitchRow(
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
+

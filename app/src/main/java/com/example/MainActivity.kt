@@ -1,6 +1,7 @@
 package com.example
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
@@ -62,6 +63,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.example.ai.configureAppCheck
 import com.example.model.EvidenceCategory
 import com.example.model.VisionMenu
 import com.example.ui.components.CameraActionBridge
@@ -81,10 +83,14 @@ import com.example.ui.screens.PhotoEvidenceScreen
 import com.example.ui.screens.PlantNatureScreen
 import com.example.ui.screens.ProcessingCenterScreen
 import com.example.ui.screens.ReportsHistoryScreen
+import com.example.ui.screens.RoadDamageMapScreen
+import com.example.ui.screens.RoadInspectionComplaintCenterScreen
+import com.example.ui.screens.RoadScanAiScreen
 import com.example.ui.screens.ScanDetailScreen
 import com.example.ui.screens.ScannerScreen
 import com.example.ui.screens.SceneUnderstandingScreen
 import com.example.ui.screens.SettingsScreen
+import com.example.ui.screens.Spatial3DViewerScreen
 import com.example.ui.screens.SpeedDistanceScreen
 import com.example.ui.screens.VaultScreen
 import com.example.ui.screens.VideoRecordingScreen
@@ -149,7 +155,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Configure Firebase App Check with launch intent before UI or ViewModels.
+        // Configure Firebase App Check synchronously before any UI or ViewModel triggers Gemini AI Logic.
+        val appCheckReady = configureAppCheck(this, intent)
+        UltraVisionApplication.updateFirebaseStatus(
+            configured = appCheckReady,
+            error = if (appCheckReady) null else "FirebaseApp or App Check failed to initialize."
+        )
 
         enableEdgeToEdge()
 
@@ -176,6 +187,7 @@ fun UltraVisionApp(
     val preferences by viewModel.preferences.collectAsStateWithLifecycle()
     val allEvidence by viewModel.allEvidence.collectAsStateWithLifecycle()
     val allReports by viewModel.allReports.collectAsStateWithLifecycle()
+    val enrolledFaces by viewModel.enrolledFaces.collectAsStateWithLifecycle()
     val processingState by viewModel.processingState.collectAsStateWithLifecycle()
     val imageMatchingState by viewModel.imageMatchingState.collectAsStateWithLifecycle()
     val sceneVqaState by viewModel.sceneVqaState.collectAsStateWithLifecycle()
@@ -183,6 +195,15 @@ fun UltraVisionApp(
     val videoState by viewModel.videoState.collectAsStateWithLifecycle()
     val ocrState by viewModel.ocrState.collectAsStateWithLifecycle()
     val uploadState by viewModel.uploadState.collectAsStateWithLifecycle()
+
+    val roadState by viewModel.roadState.collectAsStateWithLifecycle()
+    val roadTrips by viewModel.roadTrips.collectAsStateWithLifecycle()
+    val roadDamages by viewModel.roadDamages.collectAsStateWithLifecycle()
+    val roadComplaints by viewModel.roadComplaints.collectAsStateWithLifecycle()
+    val vehicleDamages by viewModel.vehicleDamages.collectAsStateWithLifecycle()
+    val walletTransactions by viewModel.walletTransactions.collectAsStateWithLifecycle()
+    val roadAuditLogs by viewModel.roadAuditLogs.collectAsStateWithLifecycle()
+    val financialSummary by viewModel.financialSummary.collectAsStateWithLifecycle()
 
     val scannerState by viewModel.scannerState.collectAsStateWithLifecycle()
     val allScans by viewModel.allScans.collectAsStateWithLifecycle()
@@ -195,6 +216,14 @@ fun UltraVisionApp(
     var hasCameraPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var hasLocationPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
         )
     }
@@ -219,8 +248,28 @@ fun UltraVisionApp(
         }
     }
 
+    val locationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val granted = grants[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            grants[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        hasLocationPermission = granted
+        viewModel.refreshRoadGpsBinding()
+        if (!granted) {
+            showMessage("Location permission denied. Road damage GPS tagging requires location permission.")
+        }
+    }
+
     val requestCameraPermission: () -> Unit = {
         cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+    }
+    val requestLocationPermission: () -> Unit = {
+        locationPermissionLauncher.launch(
+            arrayOf(
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            )
+        )
     }
 
     val quickPhotoPicker = rememberLauncherForActivityResult(
@@ -336,6 +385,9 @@ fun UltraVisionApp(
                             liveState = liveState,
                             preferences = preferences,
                             recentEvidence = allEvidence,
+                            enrolledFaces = enrolledFaces,
+                            roadScanEnabled = roadState.isRoadScanEnabled,
+                            roadDamageCount = roadDamages.size,
                             hasCameraPermission = hasCameraPermission,
                             cameraBridge = cameraBridge,
                             onRequestCameraPermission = requestCameraPermission,
@@ -347,6 +399,7 @@ fun UltraVisionApp(
                             onCameraStatusChanged = viewModel::updateCameraStatusLabel,
                             onObjectTapped = viewModel::inspectDetectedObject,
                             onToggleCountingPause = viewModel::toggleCountingPaused,
+                            onSelectAiMode = viewModel::setAiProcessingMode,
                             onQuickCapturePhoto = {
                                 cameraBridge.captureStill { bmp ->
                                     viewModel.processCapturedPhoto(bmp)
@@ -362,7 +415,8 @@ fun UltraVisionApp(
                         AllMenusScreen(
                             serviceStatus = liveState.serviceStatus,
                             onOpenMenu = navigateToMenu,
-                            onOpenCompareLab = { navController.navigate(ROUTE_LAB) }
+                            onOpenCompareLab = { navController.navigate(ROUTE_LAB) },
+                            onOpenVault = { navController.navigate(ROUTE_VAULT) }
                         )
                     }
 
@@ -388,6 +442,7 @@ fun UltraVisionApp(
                                     navController.navigate(VisionMenu.PHOTO_EVIDENCE.id)
                                 }
                             },
+                            onOpen3DViewer = { navController.navigate(VisionMenu.SPATIAL_3D.id) },
                             onShowMessage = showMessage
                         )
                     }
@@ -413,7 +468,87 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 3. Plant & Nature Recognition
+                    // 3. ROAD SCAN AI (Independent Module)
+                    composable(VisionMenu.ROAD_SCAN_AI.id) {
+                        RoadScanAiScreen(
+                            roadState = roadState,
+                            preferences = preferences,
+                            serviceStatus = liveState.serviceStatus,
+                            roadDamages = roadDamages,
+                            hasCameraPermission = hasCameraPermission,
+                            hasLocationPermission = hasLocationPermission,
+                            preferFrontCamera = liveState.preferFrontCamera,
+                            cameraBridge = cameraBridge,
+                            onBack = { navController.popBackStack() },
+                            onRequestCameraPermission = requestCameraPermission,
+                            onRequestLocationPermission = requestLocationPermission,
+                            onToggleRoadScanEnabled = { enabled ->
+                                viewModel.setRoadScanEnabled(enabled)
+                            },
+                            onStartTrip = { viewModel.startRoadTrip() },
+                            onPauseTrip = viewModel::pauseRoadTrip,
+                            onResumeTrip = viewModel::resumeRoadTrip,
+                            onStopTrip = { viewModel.stopRoadTripAndCompile(true) },
+                            onToggleCameraEnabled = viewModel::toggleCameraEnabled,
+                            onSwitchCamera = viewModel::switchCameraLens,
+                            onProcessRoadFrame = viewModel::processRoadFrame,
+                            onCorrectDamage = viewModel::correctRoadDamage,
+                            onDeleteDamage = viewModel::deleteRoadDamage,
+                            onToggleMajorOnly = viewModel::setRoadTripMajorOnly,
+                            onSyncPending = {
+                                viewModel.syncPendingRoadRecords { count ->
+                                    showMessage("Processed offline queue ($count record(s) evaluated).")
+                                }
+                            },
+                            onOpenMap = { navController.navigate(VisionMenu.ROAD_DAMAGE_MAP.id) },
+                            onOpenComplaintCenter = { navController.navigate(VisionMenu.ROAD_COMPLAINT_CENTER.id) },
+                            onShowMessage = showMessage
+                        )
+                    }
+
+                    // 4. GPS Road Damage Map
+                    composable(VisionMenu.ROAD_DAMAGE_MAP.id) {
+                        RoadDamageMapScreen(
+                            roadState = roadState,
+                            serviceStatus = liveState.serviceStatus,
+                            damages = roadDamages,
+                            onBack = { navController.popBackStack() },
+                            onCorrectDamage = viewModel::correctRoadDamage,
+                            onShowMessage = showMessage
+                        )
+                    }
+
+                    // 5. Road Inspection & Government Complaint Center
+                    composable(VisionMenu.ROAD_COMPLAINT_CENTER.id) {
+                        RoadInspectionComplaintCenterScreen(
+                            serviceStatus = liveState.serviceStatus,
+                            trips = roadTrips,
+                            damages = roadDamages,
+                            complaints = roadComplaints,
+                            vehicleDamages = vehicleDamages,
+                            walletTransactions = walletTransactions,
+                            auditLogs = roadAuditLogs,
+                            financialSummary = financialSummary,
+                            verifiedApiUrl = preferences.verifiedComplaintApiUrl,
+                            onBack = { navController.popBackStack() },
+                            onPrepareComplaintForTrip = viewModel::prepareManualComplaintForTrip,
+                            onSubmitComplaintViaApi = viewModel::submitComplaintViaApi,
+                            onConfirmPortalSubmission = viewModel::confirmPortalSubmission,
+                            onSyncPending = {
+                                viewModel.syncPendingRoadRecords { count ->
+                                    showMessage("Synced offline records ($count processed).")
+                                }
+                            },
+                            onLogVehicleDamage = viewModel::logVehicleDamage,
+                            onRecordVerifiedPayout = viewModel::recordVerifiedCompensation,
+                            onExportBackupJson = { onUriReady ->
+                                viewModel.exportDatabaseBackupJson(onUriReady)
+                            },
+                            onShowMessage = showMessage
+                        )
+                    }
+
+                    // 6. Plant & Nature Recognition
                     composable(VisionMenu.PLANT_NATURE.id) {
                         PlantNatureScreen(
                             liveState = liveState,
@@ -435,11 +570,12 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 4. Face & Person Detection
+                    // 7. Face & Person Detection
                     composable(VisionMenu.FACE_PERSON.id) {
                         FacePersonScreen(
                             liveState = liveState,
                             preferences = preferences,
+                            enrolledFaces = enrolledFaces,
                             hasCameraPermission = hasCameraPermission,
                             cameraBridge = cameraBridge,
                             onBack = { navController.popBackStack() },
@@ -452,11 +588,13 @@ fun UltraVisionApp(
                             onCameraStatusChanged = viewModel::updateCameraStatusLabel,
                             onObjectTapped = viewModel::inspectDetectedObject,
                             onToggleFaceConsent = viewModel::setFaceRecognitionConsent,
+                            onEnrollFace = viewModel::enrollDetectedFace,
+                            onDeleteEnrolledFace = viewModel::deleteEnrolledFace,
                             onShowMessage = showMessage
                         )
                     }
 
-                    // 5. Object Counting
+                    // 8. Object Counting
                     composable(VisionMenu.OBJECT_COUNTING.id) {
                         ObjectCountingScreen(
                             liveState = liveState,
@@ -473,7 +611,7 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 6. Speed & Distance Analysis
+                    // 9. Speed & Distance Analysis
                     composable(VisionMenu.SPEED_DISTANCE.id) {
                         SpeedDistanceScreen(
                             liveState = liveState,
@@ -482,7 +620,20 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 7. Image Matching & Internet Search
+                    // 10. 3D Spatial Visualization
+                    composable(VisionMenu.SPATIAL_3D.id) {
+                        Spatial3DViewerScreen(
+                            liveState = liveState,
+                            onBack = { navController.popBackStack() },
+                            onOpenLiveVision = {
+                                navController.navigate(VisionMenu.LIVE_VISION.id) {
+                                    launchSingleTop = true
+                                }
+                            }
+                        )
+                    }
+
+                    // 11. Image Matching & Internet Search
                     composable(VisionMenu.IMAGE_MATCHING.id) {
                         ImageMatchingScreen(
                             state = imageMatchingState,
@@ -493,17 +644,18 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 8. Scene Understanding
+                    // 12. Scene Understanding
                     composable(VisionMenu.SCENE_UNDERSTANDING.id) {
                         SceneUnderstandingScreen(
                             liveState = liveState,
                             vqaState = sceneVqaState,
                             onBack = { navController.popBackStack() },
+                            onPickSceneImage = viewModel::analyzeScenePickedUri,
                             onAskQuestion = viewModel::askSceneQuestion
                         )
                     }
 
-                    // 9. Photo Evidence (independent from video)
+                    // 13. Photo Evidence
                     composable(VisionMenu.PHOTO_EVIDENCE.id) {
                         PhotoEvidenceScreen(
                             photoState = photoEvidenceState,
@@ -530,7 +682,7 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 10. Video Recording
+                    // 14. Video Recording & Gallery Video Import
                     composable(VisionMenu.VIDEO_RECORDING.id) {
                         VideoRecordingScreen(
                             videoState = videoState,
@@ -552,26 +704,33 @@ fun UltraVisionApp(
                                 viewModel.onVideoSaved(path)
                                 showMessage("Video saved to Evidence Gallery.")
                             },
+                            onImportVideoUri = viewModel::importVideoFromGallery,
                             onAnalyzeVideo = viewModel::analyzeRecordedVideo,
                             onDeleteVideo = viewModel::deleteEvidence,
                             onShowMessage = showMessage
                         )
                     }
 
-                    // 11. OCR & Text Scanner
+                    // 15. OCR & Text Scanner (Live Viewfinder + Offline/Online OCR)
                     composable(VisionMenu.OCR_SCANNER.id) {
                         OcrScannerScreen(
                             ocrState = ocrState,
                             liveState = liveState,
+                            preferences = preferences,
+                            hasCameraPermission = hasCameraPermission,
                             cameraBridge = cameraBridge,
                             onBack = { navController.popBackStack() },
+                            onRequestPermission = requestCameraPermission,
+                            onToggleCameraEnabled = viewModel::toggleCameraEnabled,
+                            onSwitchCamera = viewModel::switchCameraLens,
+                            onCameraStatusChanged = viewModel::updateCameraStatusLabel,
                             onCaptureOcrBitmap = viewModel::analyzeOcrBitmap,
                             onPickOcrUri = viewModel::analyzeOcrUri,
                             onShowMessage = showMessage
                         )
                     }
 
-                    // 12. Deep Image Analysis (existing ScannerScreen preserved cleanly)
+                    // 16. Deep Image Analysis
                     composable(VisionMenu.IMAGE_ANALYSIS.id) {
                         ScannerScreen(
                             state = scannerState,
@@ -590,29 +749,32 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 13. File Upload
+                    // 17. File Upload
                     composable(VisionMenu.FILE_UPLOAD.id) {
                         FileUploadScreen(
                             uploadState = uploadState,
                             liveState = liveState,
+                            preferences = preferences,
                             onBack = { navController.popBackStack() },
                             onUploadSelected = viewModel::handleUploadedFile
                         )
                     }
 
-                    // 14. Old Files & Evidence Gallery
+                    // 18. Old Files & Evidence Gallery
                     composable(VisionMenu.EVIDENCE_GALLERY.id) {
                         EvidenceGalleryScreen(
                             evidenceList = allEvidence,
                             serviceStatus = liveState.serviceStatus,
                             onBack = { navController.popBackStack() },
                             onRenameEvidence = viewModel::renameEvidence,
+                            onUpdateEvidenceNotes = viewModel::updateEvidenceNotes,
                             onDeleteEvidence = viewModel::deleteEvidence,
+                            onOpenVault = { navController.navigate(ROUTE_VAULT) },
                             onShowMessage = showMessage
                         )
                     }
 
-                    // 15. Reports & History
+                    // 19. Reports & History
                     composable(VisionMenu.REPORTS_HISTORY.id) {
                         ReportsHistoryScreen(
                             reports = allReports,
@@ -623,7 +785,7 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 16. Processing Center
+                    // 20. Processing Center
                     composable(VisionMenu.PROCESSING_CENTER.id) {
                         ProcessingCenterScreen(
                             processingState = processingState,
@@ -634,11 +796,12 @@ fun UltraVisionApp(
                         )
                     }
 
-                    // 17. Settings
+                    // 21. Settings
                     composable(VisionMenu.SETTINGS.id) {
                         SettingsScreen(
                             preferences = preferences,
                             serviceStatus = liveState.serviceStatus,
+                            offlineCapabilities = liveState.offlineCapabilities,
                             onBack = { navController.popBackStack() },
                             onToggleCameraPreview = viewModel::setCameraPreviewEnabled,
                             onToggleFrontCamera = viewModel::setPreferFrontCamera,
@@ -648,12 +811,26 @@ fun UltraVisionApp(
                             onConfidenceThresholdChange = viewModel::setConfidenceThreshold,
                             onFrameIntervalChange = viewModel::setFrameIntervalMs,
                             onResponseDetailChange = viewModel::setResponseDetail,
+                            onSelectAiMode = viewModel::setAiProcessingMode,
                             onToggleOnlineMatching = viewModel::setEnableOnlineImageMatching,
                             onToggleSaveOriginal = viewModel::setSaveOriginalEvidence,
                             onToggleSaveAnnotated = viewModel::setSaveAnnotatedOverlay,
                             onToggleSaveReports = viewModel::setSaveReportsAutomatically,
                             onToggleCloudConsent = viewModel::setCloudDataConsent,
                             onToggleFaceConsent = viewModel::setFaceRecognitionConsent,
+                            onToggleRoadMajorOnly = viewModel::setRoadTripMajorOnly,
+                            onToggleAutoGovComplaint = viewModel::setAutoGovernmentComplaint,
+                            onUpdateVerifiedApiUrl = viewModel::setVerifiedComplaintApiUrl,
+                            onExportBackupJson = {
+                                viewModel.exportDatabaseBackupJson { uri ->
+                                    val share = Intent(Intent.ACTION_SEND).apply {
+                                        type = "application/json"
+                                        putExtra(Intent.EXTRA_STREAM, uri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    context.startActivity(Intent.createChooser(share, "Export Local Database Backup JSON"))
+                                }
+                            },
                             onSetThemeMode = viewModel::setThemeMode,
                             onToggleNotifications = viewModel::setNotificationsEnabled
                         )

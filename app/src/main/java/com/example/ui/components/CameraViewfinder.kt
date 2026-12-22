@@ -4,12 +4,15 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.util.Log
+import android.util.Size as AndroidSize
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.compose.foundation.Canvas
@@ -69,6 +72,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
 import kotlinx.coroutines.suspendCancellableCoroutine
+import java.util.UUID
 import kotlin.coroutines.resume
 
 private const val TAG = "CameraViewfinder"
@@ -82,6 +86,7 @@ fun CameraViewfinder(
     onImageCaptured: (Bitmap) -> Unit,
     onCaptureError: (String) -> Unit,
     modifier: Modifier = Modifier,
+    resolutionLabel: String = "HD (720p)",
     captureDockOverlay: @Composable (
         canCapture: Boolean,
         isTorchOn: Boolean,
@@ -93,6 +98,7 @@ fun CameraViewfinder(
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val panelToken = remember { UUID.randomUUID().toString() }
 
     if (!hasCameraPermission) {
         CameraPermissionFallback(
@@ -116,7 +122,7 @@ fun CameraViewfinder(
         }
     }
 
-    LaunchedEffect(lensFacing, hasCameraPermission) {
+    LaunchedEffect(lensFacing, hasCameraPermission, resolutionLabel) {
         try {
             val provider = getCameraProvider(context)
             val backAvailable = provider.hasCamera(CameraSelector.DEFAULT_BACK_CAMERA)
@@ -137,18 +143,37 @@ fun CameraViewfinder(
                 lensFacing = resolvedFacing
             }
 
+            val targetSize = if (resolutionLabel.contains("1080")) {
+                AndroidSize(1920, 1080)
+            } else {
+                AndroidSize(1280, 720)
+            }
+            val resSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        targetSize,
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
+
             val selector = CameraSelector.Builder()
                 .requireLensFacing(resolvedFacing)
                 .build()
 
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
-            }
+            val preview = Preview.Builder()
+                .setResolutionSelector(resSelector)
+                .build()
+                .also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
 
             val capture = ImageCapture.Builder()
                 .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                .setResolutionSelector(resSelector)
                 .build()
 
+            CameraSessionOwner.activeToken = panelToken
             provider.unbindAll()
             val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, capture)
             boundCamera = camera
@@ -163,8 +188,11 @@ fun CameraViewfinder(
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching {
-                ProcessCameraProvider.getInstance(context).get().unbindAll()
+            if (CameraSessionOwner.activeToken == panelToken) {
+                runCatching {
+                    ProcessCameraProvider.getInstance(context).get().unbindAll()
+                }
+                CameraSessionOwner.activeToken = null
             }
         }
     }

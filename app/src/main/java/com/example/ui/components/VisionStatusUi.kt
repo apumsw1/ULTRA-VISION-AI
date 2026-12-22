@@ -8,6 +8,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,6 +16,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -31,6 +33,7 @@ import androidx.compose.material.icons.outlined.CloudOff
 import androidx.compose.material.icons.outlined.ExpandLess
 import androidx.compose.material.icons.outlined.ExpandMore
 import androidx.compose.material.icons.outlined.ImageSearch
+import androidx.compose.material.icons.outlined.Memory
 import androidx.compose.material.icons.outlined.Pause
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.Spa
@@ -40,6 +43,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -66,6 +70,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
+import com.example.model.AiExecutionMetadata
+import com.example.model.AiProcessingMode
 import com.example.model.CountingSnapshot
 import com.example.model.DetectedObject
 import com.example.model.ObjectCategory
@@ -92,8 +98,13 @@ fun OnlineStatusBadge(
         OnlineServiceStatus.ONLINE,
         OnlineServiceStatus.DETECTION_ACTIVE -> Triple(
             Color(0xFF10B981),
-            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
             MaterialTheme.colorScheme.onSecondaryContainer
+        )
+        OnlineServiceStatus.OFFLINE_ACTIVE -> Triple(
+            Color(0xFF38BDF8),
+            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.8f),
+            MaterialTheme.colorScheme.onPrimaryContainer
         )
         OnlineServiceStatus.CONNECTING,
         OnlineServiceStatus.AI_PROCESSING -> Triple(
@@ -126,10 +137,10 @@ fun OnlineStatusBadge(
                     .background(dotColor)
             )
             Icon(
-                imageVector = if (status == OnlineServiceStatus.INTERNET_DISCONNECTED) {
-                    Icons.Outlined.CloudOff
-                } else {
-                    Icons.Outlined.Wifi
+                imageVector = when (status) {
+                    OnlineServiceStatus.INTERNET_DISCONNECTED -> Icons.Outlined.CloudOff
+                    OnlineServiceStatus.OFFLINE_ACTIVE -> Icons.Outlined.Memory
+                    else -> Icons.Outlined.Wifi
                 },
                 contentDescription = null,
                 tint = textColor,
@@ -142,6 +153,96 @@ fun OnlineStatusBadge(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
+        }
+    }
+}
+
+@Composable
+fun AiExecutionTelemetryBar(
+    meta: AiExecutionMetadata,
+    processingMode: AiProcessingMode,
+    resolutionLabel: String,
+    onSelectMode: ((AiProcessingMode) -> Unit)? = null,
+    modifier: Modifier = Modifier
+) {
+    val resShort = if (resolutionLabel.contains("1080")) "HD 1080P" else "HD 720P"
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.28f)),
+        shape = RoundedCornerShape(14.dp),
+        modifier = modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Outlined.Memory,
+                        contentDescription = null,
+                        tint = if (meta.isOffline) Color(0xFF38BDF8) else MaterialTheme.colorScheme.secondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Text(
+                        text = "${meta.providerName} · ${meta.modelName}",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    shape = RoundedCornerShape(6.dp)
+                ) {
+                    Text(
+                        text = resShort,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                    )
+                }
+            }
+            Text(
+                text = "Engine: ${meta.acceleratorLabel} · Workers AI: ${meta.workersAiStatus}" +
+                    if (meta.usedFallback) " · Backup Fallback Active" else "",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (onSelectMode != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    AiProcessingMode.entries.forEach { mode ->
+                        val shortLabel = when (mode) {
+                            AiProcessingMode.AUTO -> "Auto"
+                            AiProcessingMode.ONLINE_PRIORITY -> "Online"
+                            AiProcessingMode.OFFLINE_ONLY -> "Offline Only"
+                        }
+                        FilterChip(
+                            selected = processingMode == mode,
+                            onClick = { onSelectMode(mode) },
+                            label = { Text(shortLabel, style = MaterialTheme.typography.labelSmall) },
+                            modifier = Modifier.testTag("mode_chip_${mode.name.lowercase()}")
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -212,11 +313,12 @@ fun CornerCountingOverlayCard(
     ) {
         Column(
             modifier = Modifier.padding(10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
+            verticalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .heightIn(min = 48.dp)
                     .clickable { expanded = !expanded },
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically

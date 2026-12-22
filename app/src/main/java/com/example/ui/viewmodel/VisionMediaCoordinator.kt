@@ -8,17 +8,17 @@ import android.provider.OpenableColumns
 import android.util.Log
 import com.example.ai.FirebaseConfigUnavailableException
 import com.example.ai.VisionAiRepository
+import com.example.ai.offline.OfflineOcrEngine
+import com.example.ai.offline.OfflineVisionCoordinator
 import com.example.data.local.ImageStorageHelper
-import com.example.data.local.ScanRecord
 import com.example.data.repository.ScanRepository
 import com.example.data.repository.VisionPreferences
+import com.example.model.AiExecutionMetadata
+import com.example.model.AiProcessingMode
 import com.example.model.DetectedObject
 import com.example.model.EvidenceCategory
-import com.example.model.ObjectCategory
-import com.example.model.ProcessingTask
 import com.example.model.ReportCategory
 import com.example.model.SceneUnderstandingSnapshot
-import com.example.model.TaskState
 import com.example.model.VisionMode
 import com.example.network.ImageMatchingService
 import kotlinx.coroutines.CancellationException
@@ -27,10 +27,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 
 private const val TAG = "VisionMediaCoordinator"
 
@@ -39,6 +39,7 @@ internal class VisionMediaCoordinator(
     private val scope: CoroutineScope,
     private val scanRepository: ScanRepository,
     private val aiRepository: VisionAiRepository,
+    private val offlineCoordinator: OfflineVisionCoordinator,
     private val imageMatchingService: ImageMatchingService,
     private val isOnlineProvider: () -> Boolean,
     private val prefsProvider: () -> VisionPreferences,
@@ -56,6 +57,24 @@ internal class VisionMediaCoordinator(
     val videoState = MutableStateFlow(VideoModuleUiState())
     val ocrState = MutableStateFlow(OcrModuleUiState())
     val uploadState = MutableStateFlow(UploadModuleUiState())
+
+    private fun offlineMeta(modelLabel: String): AiExecutionMetadata = AiExecutionMetadata(
+        providerName = "On-Device Offline AI",
+        modelName = modelLabel,
+        isOffline = true,
+        usedFallback = false,
+        workersAiStatus = "Not Configured",
+        acceleratorLabel = offlineCoordinator.cocoDetector.activeAcceleratorLabel
+    )
+
+    private fun shouldRunOffline(prefs: VisionPreferences): Boolean {
+        val online = isOnlineProvider()
+        return when (prefs.aiProcessingMode) {
+            AiProcessingMode.OFFLINE_ONLY -> true
+            AiProcessingMode.ONLINE_PRIORITY -> false
+            AiProcessingMode.AUTO -> !online || !prefs.cloudDataConsent
+        }
+    }
 
     fun setPhotoOverlayMode(includeAiOverlay: Boolean) {
         photoEvidenceState.update { state ->
@@ -84,7 +103,6 @@ internal class VisionMediaCoordinator(
     fun processCapturedPhoto(bitmap: Bitmap) {
         activePhotoJob?.cancel()
         val includeAi = photoEvidenceState.value.includeAiOverlay
-        val isOnline = isOnlineProvider()
         val prefs = prefsProvider()
 
         if (!includeAi) {
@@ -102,20 +120,24 @@ internal class VisionMediaCoordinator(
             return
         }
 
-        if (!isOnline || !prefs.cloudDataConsent) {
+        val runOffline = shouldRunOffline(prefs)
+        if (!runOffline && (!isOnlineProvider() || !prefs.cloudDataConsent)) {
             photoEvidenceState.update {
                 it.copy(
                     originalBitmap = bitmap,
                     previewBitmap = bitmap,
                     isProcessing = false,
-                    error = if (!isOnline) "Internet disconnected. Switched to clean photo preview." else "Cloud AI consent is disabled in Settings."
+                    error = if (!isOnlineProvider()) "Online Priority mode selected, but internet is disconnected." else "Cloud AI consent is disabled in Settings."
                 )
             }
             return
         }
 
         activePhotoJob = scope.launch {
-            val taskId = trackTaskStart("AI Photo Evidence", "Detecting objects for evidence photo") {
+            val taskId = trackTaskStart(
+                "AI Photo Evidence",
+                if (runOffline) "Detecting objects offline (LiteRT COCO-SSD)" else "Detecting objects via Gemini Vision"
+            ) {
                 processCapturedPhoto(bitmap)
             }
             photoEvidenceState.update {
@@ -129,13 +151,25 @@ internal class VisionMediaCoordinator(
                 )
             }
             try {
-                val payload = aiRepository.detectLiveSceneObjects(
-                    bitmap = ImageStorageHelper.scaleForLiveInference(bitmap),
-                    confidenceThreshold = prefs.confidenceThreshold,
-                    responseDetail = prefs.responseDetail,
-                    includePersonPresentation = false
-                )
-                val detected = payload.detections.mapIndexed { idx, raw ->
+                val (scene, rawDetections, meta) = if (runOffline) {
+                    val offlineRes = offlineCoordinator.analyzeLiveScene(
+                        bitmap = ImageStorageHelper.scaleForLiveInference(bitmap),
+                        confidenceThreshold = prefs.confidenceThreshold,
+                        faceConsentEnabled = prefs.faceRecognitionConsent,
+                        enrolledFaces = scanRepository.getEnrolledFacesSnapshot()
+                    )
+                    Triple(offlineRes.scene, offlineRes.rawDetections, offlineMeta("LiteRT COCO-SSD v1 + ML Kit"))
+                } else {
+                    val payload = aiRepository.detectLiveSceneObjects(
+                        bitmap = ImageStorageHelper.scaleForLiveInference(bitmap),
+                        confidenceThreshold = prefs.confidenceThreshold,
+                        responseDetail = prefs.responseDetail,
+                        includePersonPresentation = false
+                    )
+                    Triple(payload.scene, payload.detections, aiRepository.lastExecutionMetadata.value)
+                }
+
+                val detected = rawDetections.mapIndexed { idx, raw ->
                     DetectedObject(
                         trackingId = "EV-${idx + 1}",
                         label = raw.label,
@@ -159,7 +193,7 @@ internal class VisionMediaCoordinator(
                     bitmap
                 }
                 val summary = buildString {
-                    append("${payload.scene.sceneType}: ${payload.scene.description}")
+                    append("${scene.sceneType}: ${scene.description}")
                     if (detected.isNotEmpty()) {
                         append("\nDetected (${detected.size}): ")
                         append(detected.joinToString(", ") { "${it.label} ${(it.confidence * 100).toInt()}%" })
@@ -170,10 +204,11 @@ internal class VisionMediaCoordinator(
                         previewBitmap = annotated,
                         capturedObjects = detected,
                         reportSummary = summary,
-                        isProcessing = false
+                        isProcessing = false,
+                        executionMeta = meta
                     )
                 }
-                trackTaskSuccess(taskId, "Photo evidence annotated (${detected.size} objects)")
+                trackTaskSuccess(taskId, "Photo evidence ready (${detected.size} detections via ${meta.modelName})")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -193,21 +228,26 @@ internal class VisionMediaCoordinator(
         val original = state.originalBitmap ?: preview
         val prefs = prefsProvider()
 
-        val savedPath = ImageStorageHelper.saveBitmapToEvidence(
-            app,
-            preview,
-            if (state.includeAiOverlay) "ai_evidence" else "clean_photo"
-        )
-        if (state.includeAiOverlay && prefs.saveOriginalEvidence && original != preview) {
-            val cleanPath = ImageStorageHelper.saveBitmapToEvidence(app, original, "clean_photo")
-            scanRepository.saveEvidence(
-                title = "Clean Photo Backup",
-                category = EvidenceCategory.CLEAN_PHOTO,
-                filePath = cleanPath,
-                summary = "Original unannotated photo backup",
-                reportDetails = state.notes.ifBlank { "Captured alongside AI Evidence Photo" },
-                notes = state.notes
-            )
+        // Always save original unannotated image alongside annotated evidence
+        val originalPath = ImageStorageHelper.saveBitmapToEvidence(app, original, "orig_photo")
+        val primaryPath = if (state.includeAiOverlay && state.capturedObjects.isNotEmpty()) {
+            ImageStorageHelper.saveBitmapToEvidence(app, preview, "ai_evidence")
+        } else {
+            originalPath
+        }
+
+        val countsMap = state.capturedObjects.groupBy { it.label }.mapValues { it.value.size }
+        val countsJson = JSONObject().apply {
+            countsMap.forEach { (k, v) -> put(k, v) }
+        }.toString()
+        val objectsSummary = state.capturedObjects.joinToString(", ") {
+            "${it.label} (${(it.confidence * 100).toInt()}%)"
+        }
+        val avgConf = if (state.capturedObjects.isNotEmpty()) {
+            val avg = state.capturedObjects.map { it.confidence }.average()
+            "Avg ${(avg * 100).toInt()}% (${state.capturedObjects.size} objects)"
+        } else {
+            "Clean capture"
         }
 
         val category = if (state.includeAiOverlay) {
@@ -224,13 +264,21 @@ internal class VisionMediaCoordinator(
         scanRepository.saveEvidence(
             title = title,
             category = category,
-            filePath = savedPath,
+            filePath = primaryPath,
+            thumbnailPath = primaryPath,
             summary = state.reportSummary.ifBlank { title },
             reportDetails = buildString {
                 appendLine(state.reportSummary)
                 if (state.notes.isNotBlank()) appendLine("User notes: ${state.notes}")
             },
-            notes = state.notes
+            notes = state.notes,
+            originalFilePath = originalPath,
+            detectedObjectsSummary = objectsSummary,
+            objectCountsJson = countsJson,
+            confidenceSummary = avgConf,
+            providerName = state.executionMeta.providerName,
+            modelName = state.executionMeta.modelName,
+            processingMode = prefs.aiProcessingMode.label
         )
         if (prefs.saveReportsAutomatically) {
             scanRepository.saveReport(
@@ -239,12 +287,14 @@ internal class VisionMediaCoordinator(
                 summary = state.reportSummary.take(160),
                 detailsBody = buildString {
                     appendLine(state.reportSummary)
+                    if (objectsSummary.isNotBlank()) appendLine("Detected: $objectsSummary")
+                    appendLine("Original File: $originalPath")
                     if (state.notes.isNotBlank()) appendLine("Notes: ${state.notes}")
                 },
-                sourceReferences = savedPath
+                sourceReferences = primaryPath
             )
         }
-        photoEvidenceState.update { it.copy(savedFilePath = savedPath) }
+        photoEvidenceState.update { it.copy(savedFilePath = primaryPath) }
         return true
     }
 
@@ -287,41 +337,81 @@ internal class VisionMediaCoordinator(
                 thumbnailPath = thumb,
                 mimeType = "video/mp4",
                 summary = "MP4 recording (${duration}s)",
-                reportDetails = "Saved locally in application evidence storage."
+                reportDetails = "Saved locally in application evidence storage.",
+                originalFilePath = videoPath
             )
         }
     }
 
+    fun importVideoFromGallery(uri: Uri) {
+        scope.launch {
+            val copiedPath = ImageStorageHelper.copyUploadedFileToLocal(app, uri, "mp4")
+            if (copiedPath == null) {
+                videoState.update { it.copy(error = "Unable to copy selected video into local storage.") }
+                return@launch
+            }
+            val thumb = ImageStorageHelper.extractVideoThumbnail(app, copiedPath) ?: copiedPath
+            videoState.update {
+                it.copy(latestVideoPath = copiedPath, analysisText = "", error = null)
+            }
+            scanRepository.saveEvidence(
+                title = "Imported Video (${java.io.File(copiedPath).name})",
+                category = EvidenceCategory.RECORDED_VIDEO,
+                filePath = copiedPath,
+                thumbnailPath = thumb,
+                mimeType = "video/mp4",
+                summary = "Imported MP4 video for AI frame tracking",
+                reportDetails = "Imported into local evidence storage: $copiedPath",
+                originalFilePath = copiedPath
+            )
+            analyzeRecordedVideo(copiedPath)
+        }
+    }
+
     fun analyzeRecordedVideo(videoPath: String) {
-        if (!isOnlineProvider()) {
-            videoState.update { it.copy(error = "Internet disconnected. Cannot run online video frame analysis.") }
+        val prefs = prefsProvider()
+        val runOffline = shouldRunOffline(prefs)
+        if (!runOffline && (!isOnlineProvider() || !prefs.cloudDataConsent)) {
+            videoState.update { it.copy(error = "Internet disconnected. Switch AI Mode to Auto or Offline Only for on-device video tracking.") }
             return
         }
         scope.launch {
-            val taskId = trackTaskStart("Video Frame Analysis", "Extracting key frames") {
+            val taskId = trackTaskStart(
+                "Video Frame Analysis",
+                if (runOffline) "Tracking objects across video frames offline" else "Extracting key frames for Gemini"
+            ) {
                 analyzeRecordedVideo(videoPath)
             }
             videoState.update { it.copy(isAnalyzingVideo = true, analysisText = "", error = null) }
             try {
                 val uri = Uri.fromFile(java.io.File(videoPath))
-                val frames = ImageStorageHelper.extractVideoFrames(app, uri, maxFrames = 4)
-                val reply = aiRepository.analyzeVideoFramesStream(
-                    frames = frames,
-                    promptText = "Analyze this recorded video. Describe the scene, objects, vehicles, plants, people, visible text, and any changes across frames."
-                ) { partial ->
-                    videoState.update { it.copy(analysisText = partial) }
+                val frames = ImageStorageHelper.extractVideoFrames(app, uri, maxFrames = 6)
+                if (frames.isEmpty()) throw IllegalStateException("No video frames could be decoded from this file.")
+
+                val (reply, meta) = if (runOffline) {
+                    val (report, _) = offlineCoordinator.analyzeVideoFramesOffline(frames, prefs.confidenceThreshold)
+                    report to offlineMeta("LiteRT COCO-SSD v1 Video Tracker")
+                } else {
+                    val text = aiRepository.analyzeVideoFramesStream(
+                        frames = frames,
+                        promptText = "Analyze this recorded video. Describe the scene, moving objects, vehicles, plants, people, visible text, and any changes across frames."
+                    ) { partial ->
+                        videoState.update { it.copy(analysisText = partial) }
+                    }
+                    text to aiRepository.lastExecutionMetadata.value
                 }
-                videoState.update { it.copy(isAnalyzingVideo = false, analysisText = reply) }
-                if (prefsProvider().saveReportsAutomatically) {
+
+                videoState.update { it.copy(isAnalyzingVideo = false, analysisText = reply, executionMeta = meta) }
+                if (prefs.saveReportsAutomatically) {
                     scanRepository.saveReport(
                         category = ReportCategory.VIDEO_ANALYSIS,
-                        title = "Video AI Analysis",
+                        title = "Video AI Analysis (${meta.modelName})",
                         summary = reply.take(180),
                         detailsBody = reply,
                         sourceReferences = videoPath
                     )
                 }
-                trackTaskSuccess(taskId, "Video frames analyzed (${frames.size} frames)")
+                trackTaskSuccess(taskId, "Video analyzed (${frames.size} frames · ${meta.modelName})")
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -333,40 +423,62 @@ internal class VisionMediaCoordinator(
     }
 
     fun analyzeOcrBitmap(bitmap: Bitmap) {
-        if (!isOnlineProvider()) {
-            ocrState.update { it.copy(sourceBitmap = bitmap, error = "Internet disconnected. Online OCR requires connectivity.") }
+        val prefs = prefsProvider()
+        val runOffline = shouldRunOffline(prefs)
+        if (!runOffline && (!isOnlineProvider() || !prefs.cloudDataConsent)) {
+            ocrState.update { it.copy(sourceBitmap = bitmap, error = "Online Priority mode selected, but internet is disconnected.") }
             return
         }
         scope.launch {
-            val taskId = trackTaskStart("OCR & Text Scan", "Extracting printed & handwritten text") {
+            val taskId = trackTaskStart(
+                "OCR & Text Scan",
+                if (runOffline) "Running on-device ML Kit OCR" else "Extracting text via Gemini Vision"
+            ) {
                 analyzeOcrBitmap(bitmap)
             }
             ocrState.update {
                 it.copy(sourceBitmap = bitmap, extractedText = "", summary = "", isProcessing = true, error = null)
             }
             try {
-                val result = aiRepository.analyzeImage(
-                    bitmap = bitmap,
-                    mode = VisionMode.OCR,
-                    customPrompt = "Extract all visible printed text, documents, signs, labels, plates, and numbers accurately verbatim."
-                )
-                val text = result.extractedText.ifBlank { result.summary }
+                val (text, summary, meta) = if (runOffline) {
+                    val recognized = OfflineOcrEngine.recognizeText(bitmap)
+                    Triple(
+                        recognized.ifBlank { "(No printed Latin text detected on-device)" },
+                        if (recognized.isBlank()) "Offline ML Kit OCR found no legible printed text." else "Offline ML Kit extracted ${recognized.length} characters.",
+                        offlineMeta("ML Kit Text Recognition v2")
+                    )
+                } else {
+                    val result = aiRepository.analyzeImage(
+                        bitmap = bitmap,
+                        mode = VisionMode.OCR,
+                        customPrompt = "Extract all visible printed text, documents, signs, labels, plates, and numbers accurately verbatim."
+                    )
+                    Triple(
+                        result.extractedText.ifBlank { result.summary },
+                        result.summary,
+                        aiRepository.lastExecutionMetadata.value
+                    )
+                }
                 ocrState.update {
-                    it.copy(extractedText = text, summary = result.summary, isProcessing = false)
+                    it.copy(extractedText = text, summary = summary, isProcessing = false, executionMeta = meta)
                 }
                 val savedPath = ImageStorageHelper.saveBitmapToEvidence(app, bitmap, "ocr")
                 scanRepository.saveEvidence(
-                    title = result.title.ifBlank { "OCR Scan" },
+                    title = if (meta.isOffline) "Offline OCR Scan" else "OCR Scan",
                     category = EvidenceCategory.OCR_RESULT,
                     filePath = savedPath,
+                    originalFilePath = savedPath,
                     summary = text.take(140),
-                    reportDetails = text
+                    reportDetails = text,
+                    providerName = meta.providerName,
+                    modelName = meta.modelName,
+                    processingMode = prefs.aiProcessingMode.label
                 )
-                if (prefsProvider().saveReportsAutomatically) {
+                if (prefs.saveReportsAutomatically) {
                     scanRepository.saveReport(
                         category = ReportCategory.OCR,
-                        title = result.title.ifBlank { "OCR Text Extraction" },
-                        summary = result.summary,
+                        title = "OCR Text Extraction (${meta.modelName})",
+                        summary = summary,
                         detailsBody = text,
                         sourceReferences = savedPath
                     )
@@ -386,7 +498,7 @@ internal class VisionMediaCoordinator(
         val clean = query.trim()
         if (clean.isEmpty()) return
         if (!isOnlineProvider()) {
-            imageMatchingState.update { it.copy(queryText = clean, error = "Internet disconnected.") }
+            imageMatchingState.update { it.copy(queryText = clean, error = "Internet disconnected. Online visual reference search requires connectivity.") }
             return
         }
         scope.launch {
@@ -421,7 +533,7 @@ internal class VisionMediaCoordinator(
             }
             if (!isOnlineProvider()) {
                 imageMatchingState.update {
-                    it.copy(targetBitmap = bmp, error = "Internet disconnected. Cannot run online visual matching.")
+                    it.copy(targetBitmap = bmp, error = "Internet disconnected. Online matching unavailable.")
                 }
                 return@launch
             }
@@ -478,7 +590,26 @@ internal class VisionMediaCoordinator(
         val clean = question.trim()
         if (clean.isEmpty()) return
         if (bitmap == null) {
-            sceneVqaState.update { it.copy(error = "Capture or enable live camera first to ask about the scene.") }
+            sceneVqaState.update { it.copy(error = "Capture, pick an image, or enable live camera first to ask about the scene.") }
+            return
+        }
+        val prefs = prefsProvider()
+        val runOffline = shouldRunOffline(prefs)
+        if (runOffline) {
+            scope.launch {
+                sceneVqaState.update { it.copy(questionInput = clean, isAsking = true, answerText = "", error = null) }
+                val offRes = offlineCoordinator.analyzeStillImageOffline(bitmap, VisionMode.INSPECT, prefs.confidenceThreshold)
+                val honestOfflineReply = buildString {
+                    appendLine("[Offline Scene Summary — Open-ended conversational VQA requires Online Gemini]")
+                    appendLine("Scene Snapshot: ${scene.sceneType} — ${scene.description}")
+                    appendLine("Local Findings:")
+                    offRes.keyFindings.forEach { appendLine("• $it") }
+                    if (offRes.extractedText.isNotBlank()) {
+                        appendLine("Extracted Text: ${offRes.extractedText.take(240)}")
+                    }
+                }
+                sceneVqaState.update { it.copy(isAsking = false, answerText = honestOfflineReply) }
+            }
             return
         }
         if (!isOnlineProvider()) {
@@ -510,11 +641,13 @@ internal class VisionMediaCoordinator(
         activeUploadJob?.cancel()
         val mime = app.contentResolver.getType(uri).orEmpty()
         val name = queryFileName(app, uri)
+        val prefs = prefsProvider()
+        val runOffline = shouldRunOffline(prefs)
 
         activeUploadJob = scope.launch {
-            if (!isOnlineProvider()) {
+            if (!runOffline && (!isOnlineProvider() || !prefs.cloudDataConsent)) {
                 uploadState.update {
-                    it.copy(fileName = name, fileTypeLabel = mime, error = "Internet disconnected. Cannot analyze uploaded file online.")
+                    it.copy(fileName = name, fileTypeLabel = mime, error = "Internet disconnected. Switch AI Mode to Auto or Offline Only.")
                 }
                 return@launch
             }
@@ -535,7 +668,13 @@ internal class VisionMediaCoordinator(
                             ?: throw IllegalStateException("Unable to decode image file.")
                         val path = ImageStorageHelper.saveBitmapToEvidence(app, bmp, "upload_img")
                         uploadState.update { it.copy(previewBitmap = bmp, localFilePath = path) }
-                        val res = aiRepository.analyzeImage(bmp, VisionMode.INSPECT, "Analyze this uploaded image thoroughly.")
+                        val (res, meta) = if (runOffline) {
+                            offlineCoordinator.analyzeStillImageOffline(bmp, VisionMode.INSPECT, prefs.confidenceThreshold) to
+                                offlineMeta("LiteRT COCO-SSD v1 + ML Kit")
+                        } else {
+                            aiRepository.analyzeImage(bmp, VisionMode.INSPECT, "Analyze this uploaded image thoroughly.") to
+                                aiRepository.lastExecutionMetadata.value
+                        }
                         val body = buildString {
                             appendLine(res.title)
                             appendLine(res.summary)
@@ -549,37 +688,51 @@ internal class VisionMediaCoordinator(
                             title = name,
                             category = EvidenceCategory.UPLOADED_FILE,
                             filePath = path,
+                            originalFilePath = path,
                             mimeType = mime,
                             summary = res.summary,
-                            reportDetails = body
+                            reportDetails = body,
+                            providerName = meta.providerName,
+                            modelName = meta.modelName,
+                            processingMode = prefs.aiProcessingMode.label
                         )
-                        uploadState.update { it.copy(analysisResult = body, isProcessing = false) }
-                        trackTaskSuccess(taskId, "Uploaded image analyzed")
+                        uploadState.update { it.copy(analysisResult = body, isProcessing = false, executionMeta = meta) }
+                        trackTaskSuccess(taskId, "Uploaded image analyzed (${meta.modelName})")
                     }
 
                     mime.startsWith("video/") -> {
                         val localPath = ImageStorageHelper.copyUploadedFileToLocal(app, uri, "mp4")
                             ?: throw IllegalStateException("Could not copy uploaded video.")
-                        val frames = ImageStorageHelper.extractVideoFrames(app, uri, maxFrames = 4)
+                        val frames = ImageStorageHelper.extractVideoFrames(app, uri, maxFrames = 5)
                         val thumb = frames.firstOrNull()?.let { ImageStorageHelper.saveBitmapToEvidence(app, it, "vthumb") }
                             ?: localPath
                         uploadState.update { it.copy(previewBitmap = frames.firstOrNull(), localFilePath = localPath) }
-                        val reply = aiRepository.analyzeVideoFramesStream(
-                            frames = frames,
-                            promptText = "Analyze this uploaded video ($name). Summarize objects, scenes, motion, and text."
-                        ) { partial ->
-                            uploadState.update { it.copy(analysisResult = partial) }
+                        val (reply, meta) = if (runOffline) {
+                            val (rep, _) = offlineCoordinator.analyzeVideoFramesOffline(frames, prefs.confidenceThreshold)
+                            rep to offlineMeta("LiteRT COCO-SSD v1 Video Tracker")
+                        } else {
+                            val text = aiRepository.analyzeVideoFramesStream(
+                                frames = frames,
+                                promptText = "Analyze this uploaded video ($name). Summarize objects, scenes, motion, and text."
+                            ) { partial ->
+                                uploadState.update { it.copy(analysisResult = partial) }
+                            }
+                            text to aiRepository.lastExecutionMetadata.value
                         }
                         scanRepository.saveEvidence(
                             title = name,
                             category = EvidenceCategory.UPLOADED_FILE,
                             filePath = localPath,
+                            originalFilePath = localPath,
                             thumbnailPath = thumb,
                             mimeType = mime,
                             summary = reply.take(150),
-                            reportDetails = reply
+                            reportDetails = reply,
+                            providerName = meta.providerName,
+                            modelName = meta.modelName,
+                            processingMode = prefs.aiProcessingMode.label
                         )
-                        uploadState.update { it.copy(analysisResult = reply, isProcessing = false) }
+                        uploadState.update { it.copy(analysisResult = reply, isProcessing = false, executionMeta = meta) }
                         trackTaskSuccess(taskId, "Uploaded video analyzed")
                     }
 
@@ -590,20 +743,34 @@ internal class VisionMediaCoordinator(
                         uploadState.update {
                             it.copy(documentPreviewText = textPreview.take(1500), localFilePath = localPath)
                         }
-                        val reply = aiRepository.analyzeDocumentTextStream(name, textPreview) { partial ->
-                            uploadState.update { it.copy(analysisResult = partial) }
+                        val (reply, meta) = if (runOffline) {
+                            val words = textPreview.split(Regex("\\s+")).filter { it.isNotBlank() }.size
+                            val lines = textPreview.lines().size
+                            val offSummary = "Offline Document Preview ($name)\n" +
+                                "Words: $words · Lines: $lines · Characters: ${textPreview.length}\n\n" +
+                                "Online LLM summarization requires internet; full extracted text preserved locally."
+                            offSummary to offlineMeta("Local Document Reader")
+                        } else {
+                            val r = aiRepository.analyzeDocumentTextStream(name, textPreview) { partial ->
+                                uploadState.update { it.copy(analysisResult = partial) }
+                            }
+                            r to aiRepository.lastExecutionMetadata.value
                         }
                         if (localPath != null) {
                             scanRepository.saveEvidence(
                                 title = name,
                                 category = EvidenceCategory.UPLOADED_FILE,
                                 filePath = localPath,
+                                originalFilePath = localPath,
                                 mimeType = mime.ifBlank { "text/plain" },
                                 summary = reply.take(150),
-                                reportDetails = reply
+                                reportDetails = reply,
+                                providerName = meta.providerName,
+                                modelName = meta.modelName,
+                                processingMode = prefs.aiProcessingMode.label
                             )
                         }
-                        uploadState.update { it.copy(analysisResult = reply, isProcessing = false) }
+                        uploadState.update { it.copy(analysisResult = reply, isProcessing = false, executionMeta = meta) }
                         trackTaskSuccess(taskId, "Uploaded document analyzed")
                     }
                 }

@@ -64,6 +64,7 @@ android {
     buildConfig = true
   }
   testOptions { unitTests { isIncludeAndroidResources = true } }
+  androidResources { noCompress += "tflite" }
   dependenciesInfo {
     includeInApk = false
     includeInBundle = true
@@ -122,10 +123,15 @@ dependencies {
   implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.litert)
+  implementation(libs.litert.gpu)
   // implementation(libs.logging.interceptor)
+  implementation(libs.mlkit.face.detection)
+  implementation(libs.mlkit.image.labeling)
+  implementation(libs.mlkit.text.recognition)
   // implementation(libs.moshi.kotlin)
   implementation(libs.okhttp)
-  // implementation(libs.play.services.location)
+  implementation(libs.play.services.location)
   // implementation(libs.retrofit)
   testImplementation(libs.androidx.compose.ui.test.junit4)
   testImplementation(libs.androidx.core)

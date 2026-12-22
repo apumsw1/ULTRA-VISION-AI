@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Matrix
 import android.util.Log
+import android.util.Size as AndroidSize
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.ImageAnalysis
@@ -13,6 +14,8 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FileOutputOptions
 import androidx.camera.video.Quality
@@ -47,9 +50,8 @@ import androidx.compose.material.icons.outlined.PhotoLibrary
 import androidx.compose.material.icons.outlined.PlayArrow
 import androidx.compose.material.icons.outlined.VideocamOff
 import androidx.compose.material3.Button
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
@@ -90,12 +92,23 @@ import com.example.data.local.ImageStorageHelper
 import com.example.model.BoundingBox
 import com.example.model.CountingZoneMode
 import com.example.model.DetectedObject
+import com.example.model.RoadDamageSeverity
+import com.example.ui.viewmodel.RoadLiveOverlayBox
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.io.File
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.coroutines.resume
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 
 private const val TAG = "EmbeddedCameraPanel"
+
+internal object CameraSessionOwner {
+    @Volatile
+    var activeToken: String? = null
+}
 
 class CameraActionBridge {
     internal var capturePhotoAction: (((Bitmap) -> Unit) -> Unit)? = null
@@ -158,10 +171,13 @@ fun EmbeddedVisionCameraPanel(
     onCameraStatusChanged: (String) -> Unit,
     onShowMessage: (String) -> Unit,
     modifier: Modifier = Modifier,
-    compactControls: Boolean = true
+    compactControls: Boolean = true,
+    resolutionLabel: String = "HD (720p)",
+    roadOverlayBoxes: List<RoadLiveOverlayBox> = emptyList()
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val panelToken = remember { UUID.randomUUID().toString() }
 
     val currentPaused by rememberUpdatedState(isLiveAnalysisPaused)
     val currentIntervalMs by rememberUpdatedState(frameIntervalMs)
@@ -192,7 +208,10 @@ fun EmbeddedVisionCameraPanel(
     DisposableEffect(Unit) {
         onDispose {
             runCatching { activeRecording?.stop() }
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            if (CameraSessionOwner.activeToken == panelToken) {
+                runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+                CameraSessionOwner.activeToken = null
+            }
             analysisExecutor.shutdown()
         }
     }
@@ -201,10 +220,14 @@ fun EmbeddedVisionCameraPanel(
         isCameraEnabled,
         hasCameraPermission,
         preferFrontCamera,
-        isVideoMode
+        isVideoMode,
+        resolutionLabel
     ) {
         if (!isCameraEnabled) {
-            runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+            if (CameraSessionOwner.activeToken == panelToken) {
+                runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+                CameraSessionOwner.activeToken = null
+            }
             boundCamera = null
             imageCapture = null
             videoCapture = null
@@ -232,15 +255,34 @@ fun EmbeddedVisionCameraPanel(
                 backAvailable -> CameraSelector.LENS_FACING_BACK
                 else -> CameraSelector.LENS_FACING_FRONT
             }
-            val selector = CameraSelector.Builder().requireLensFacing(resolvedFacing).build()
-            val preview = Preview.Builder().build().also {
-                it.surfaceProvider = previewView.surfaceProvider
+            val targetSize = if (resolutionLabel.contains("1080")) {
+                AndroidSize(1920, 1080)
+            } else {
+                AndroidSize(1280, 720)
             }
+            val resSelector = ResolutionSelector.Builder()
+                .setResolutionStrategy(
+                    ResolutionStrategy(
+                        targetSize,
+                        ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                    )
+                )
+                .build()
 
+            val selector = CameraSelector.Builder().requireLensFacing(resolvedFacing).build()
+            val preview = Preview.Builder()
+                .setResolutionSelector(resSelector)
+                .build()
+                .also {
+                    it.surfaceProvider = previewView.surfaceProvider
+                }
+
+            CameraSessionOwner.activeToken = panelToken
             provider.unbindAll()
             if (currentVideoMode) {
+                val quality = if (resolutionLabel.contains("1080")) Quality.FHD else Quality.HD
                 val recorder = Recorder.Builder()
-                    .setQualitySelector(QualitySelector.from(Quality.HD))
+                    .setQualitySelector(QualitySelector.from(quality))
                     .build()
                 val vCapture = VideoCapture.withOutput(recorder)
                 val camera = provider.bindToLifecycle(lifecycleOwner, selector, preview, vCapture)
@@ -254,9 +296,11 @@ fun EmbeddedVisionCameraPanel(
             } else {
                 val iCapture = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
+                    .setResolutionSelector(resSelector)
                     .build()
                 val analysis = ImageAnalysis.Builder()
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setResolutionSelector(resSelector)
                     .build()
                     .apply {
                         setAnalyzer(analysisExecutor) { image ->
@@ -488,9 +532,10 @@ fun EmbeddedVisionCameraPanel(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Interactive Detection Overlay + Zones + Reticle
+                // Interactive Detection Overlay + Zones + Reticle + Road Damage
                 DetectionBoxesCanvas(
                     objects = if (showOverlay) detectedObjects else emptyList(),
+                    roadBoxes = if (showOverlay) roadOverlayBoxes else emptyList(),
                     isFrontCamera = preferFrontCamera,
                     showReticleGrid = showReticleGrid,
                     countingZoneMode = countingZoneMode,
@@ -538,91 +583,111 @@ fun EmbeddedVisionCameraPanel(
                     }
                 }
 
-                // Compact camera controls overlay (top-right / bottom-right)
+                // Compact camera controls overlay with 48.dp touch targets and 34.dp visual pills
                 val hasTorch = boundCamera?.cameraInfo?.hasFlashUnit() == true
                 Row(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        .padding(2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(0.dp)
                 ) {
                     if (!compactControls && hasTorch) {
-                        FilledTonalIconButton(
+                        IconButton(
                             onClick = {
-                                val cam = boundCamera ?: return@FilledTonalIconButton
+                                val cam = boundCamera ?: return@IconButton
                                 if (cam.cameraInfo.hasFlashUnit()) {
                                     val next = !isTorchOn
                                     cam.cameraControl.enableTorch(next)
                                     isTorchOn = next
                                 }
                             },
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = Color.Black.copy(alpha = 0.58f),
-                                contentColor = if (isTorchOn) Color(0xFFFBBF24) else Color.White
-                            ),
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(48.dp)
                                 .testTag("embedded_torch_btn")
                         ) {
-                            Icon(
-                                imageVector = if (isTorchOn) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
-                                contentDescription = "Toggle torch",
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.62f),
+                                shape = CircleShape,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isTorchOn) Icons.Outlined.FlashOn else Icons.Outlined.FlashOff,
+                                        contentDescription = "Toggle torch",
+                                        tint = if (isTorchOn) Color(0xFFFBBF24) else Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
                     if (!isVideoMode) {
-                        FilledTonalIconButton(
+                        IconButton(
                             onClick = onTogglePause,
-                            colors = IconButtonDefaults.filledTonalIconButtonColors(
-                                containerColor = Color.Black.copy(alpha = 0.58f),
-                                contentColor = Color.White
-                            ),
                             modifier = Modifier
-                                .size(36.dp)
+                                .size(48.dp)
                                 .testTag("embedded_pause_btn")
                         ) {
-                            Icon(
-                                imageVector = if (isLiveAnalysisPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
-                                contentDescription = if (isLiveAnalysisPaused) "Resume detection" else "Pause detection",
-                                modifier = Modifier.size(18.dp)
-                            )
+                            Surface(
+                                color = Color.Black.copy(alpha = 0.62f),
+                                shape = CircleShape,
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = if (isLiveAnalysisPaused) Icons.Outlined.PlayArrow else Icons.Outlined.Pause,
+                                        contentDescription = if (isLiveAnalysisPaused) "Resume detection" else "Pause detection",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
                         }
                     }
 
-                    FilledTonalIconButton(
+                    IconButton(
                         onClick = onSwitchCamera,
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = Color.Black.copy(alpha = 0.58f),
-                            contentColor = Color.White
-                        ),
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
                             .testTag("embedded_switch_btn")
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.Cameraswitch,
-                            contentDescription = "Switch front or back camera",
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.62f),
+                            shape = CircleShape,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Cameraswitch,
+                                    contentDescription = "Switch front or back camera",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
 
-                    FilledTonalIconButton(
+                    IconButton(
                         onClick = onToggleCameraEnabled,
-                        colors = IconButtonDefaults.filledTonalIconButtonColors(
-                            containerColor = Color.Black.copy(alpha = 0.58f),
-                            contentColor = Color(0xFFFCA5A5)
-                        ),
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(48.dp)
                             .testTag("embedded_power_btn")
                     ) {
-                        Icon(
-                            imageVector = Icons.Outlined.VideocamOff,
-                            contentDescription = "Turn camera off",
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Surface(
+                            color = Color.Black.copy(alpha = 0.62f),
+                            shape = CircleShape,
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Outlined.VideocamOff,
+                                    contentDescription = "Turn camera off",
+                                    tint = Color(0xFFFCA5A5),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -633,6 +698,7 @@ fun EmbeddedVisionCameraPanel(
 @Composable
 private fun DetectionBoxesCanvas(
     objects: List<DetectedObject>,
+    roadBoxes: List<RoadLiveOverlayBox>,
     isFrontCamera: Boolean,
     showReticleGrid: Boolean,
     countingZoneMode: CountingZoneMode,
@@ -641,6 +707,7 @@ private fun DetectionBoxesCanvas(
     modifier: Modifier = Modifier
 ) {
     val currentObjects by rememberUpdatedState(objects)
+    val currentRoadBoxes by rememberUpdatedState(roadBoxes)
     val currentFront by rememberUpdatedState(isFrontCamera)
     val labelStyle = remember {
         TextStyle(
@@ -720,7 +787,7 @@ private fun DetectionBoxesCanvas(
                 style = Stroke(width = 2.2.dp.toPx())
             )
 
-            // Draw trajectory tail if moving
+            // Draw trajectory tail + directional arrowhead if moving
             if (obj.trajectory.size >= 2) {
                 for (i in 1 until obj.trajectory.size) {
                     val prev = obj.trajectory[i - 1]
@@ -728,15 +795,44 @@ private fun DetectionBoxesCanvas(
                     val px = if (currentFront) (1f - prev.x) * w else prev.x * w
                     val cx = if (currentFront) (1f - curr.x) * w else curr.x * w
                     drawLine(
-                        color = color.copy(alpha = 0.7f),
+                        color = color.copy(alpha = 0.78f),
                         start = Offset(px, prev.y * h),
                         end = Offset(cx, curr.y * h),
                         strokeWidth = 2.dp.toPx()
                     )
                 }
+                val last = obj.trajectory.last()
+                val prev = obj.trajectory[obj.trajectory.lastIndex - 1]
+                val lx = (if (currentFront) (1f - last.x) else last.x) * w
+                val ly = last.y * h
+                val px = (if (currentFront) (1f - prev.x) else prev.x) * w
+                val py = prev.y * h
+                val dx = lx - px
+                val dy = ly - py
+                if (dx * dx + dy * dy > 16f) {
+                    val angle = atan2(dy.toDouble(), dx.toDouble())
+                    val headLen = 10.dp.toPx()
+                    val a1 = angle + Math.toRadians(150.0)
+                    val a2 = angle - Math.toRadians(150.0)
+                    drawLine(
+                        color = color,
+                        start = Offset(lx, ly),
+                        end = Offset((lx + headLen * cos(a1)).toFloat(), (ly + headLen * sin(a1)).toFloat()),
+                        strokeWidth = 2.2.dp.toPx()
+                    )
+                    drawLine(
+                        color = color,
+                        start = Offset(lx, ly),
+                        end = Offset((lx + headLen * cos(a2)).toFloat(), (ly + headLen * sin(a2)).toFloat()),
+                        strokeWidth = 2.2.dp.toPx()
+                    )
+                }
             }
 
-            val labelText = "${obj.label} ${(obj.confidence * 100).toInt()}% · ${obj.trackingId}"
+            val speedTag = if (obj.estimatedSpeedMps != null && obj.isCalibratedEstimate) {
+                " · ${"%.1f".format(obj.estimatedSpeedMps)}m/s"
+            } else ""
+            val labelText = "${obj.label} ${(obj.confidence * 100).toInt()}% · ${obj.trackingId}$speedTag"
             val measured = textMeasurer.measure(labelText, style = labelStyle)
             val tagW = measured.size.width + 12f
             val tagH = measured.size.height + 8f
@@ -745,6 +841,51 @@ private fun DetectionBoxesCanvas(
 
             drawRoundRect(
                 color = color.copy(alpha = 0.88f),
+                topLeft = Offset(tagX, tagY),
+                size = Size(tagW, tagH),
+                cornerRadius = CornerRadius(6f, 6f)
+            )
+            drawText(
+                textLayoutResult = measured,
+                topLeft = Offset(tagX + 6f, tagY + 4f)
+            )
+        }
+
+        // Draw Road Scan AI boxes when active
+        currentRoadBoxes.forEach { rb ->
+            val box = mirrorIfFront(rb.box, currentFront)
+            val roadColor = when (rb.severity) {
+                RoadDamageSeverity.CRITICAL -> Color(0xFFEF4444)
+                RoadDamageSeverity.HIGH -> Color(0xFFF97316)
+                RoadDamageSeverity.MEDIUM -> Color(0xFFFBBF24)
+                RoadDamageSeverity.LOW -> Color(0xFF38BDF8)
+            }
+            val left = (box.left * w).coerceIn(0f, w)
+            val top = (box.top * h).coerceIn(0f, h)
+            val boxW = (box.width * w).coerceAtLeast(22f).coerceAtMost(w - left)
+            val boxH = (box.height * h).coerceAtLeast(22f).coerceAtMost(h - top)
+
+            drawRoundRect(
+                color = roadColor,
+                topLeft = Offset(left, top),
+                size = Size(boxW, boxH),
+                cornerRadius = CornerRadius(8f, 8f),
+                style = Stroke(
+                    width = 2.6.dp.toPx(),
+                    pathEffect = if (rb.isUncertain) PathEffect.dashPathEffect(floatArrayOf(10f, 8f)) else null
+                )
+            )
+
+            val uncertainPrefix = if (rb.isUncertain) "? " else ""
+            val tag = "$uncertainPrefix${rb.label} ${(rb.confidence * 100).toInt()}% [${rb.severity.name}]"
+            val measured = textMeasurer.measure(tag, style = labelStyle)
+            val tagW = measured.size.width + 12f
+            val tagH = measured.size.height + 8f
+            val tagY = (top - tagH).coerceAtLeast(2f)
+            val tagX = left.coerceAtMost((w - tagW).coerceAtLeast(0f))
+
+            drawRoundRect(
+                color = roadColor.copy(alpha = 0.92f),
                 topLeft = Offset(tagX, tagY),
                 size = Size(tagW, tagH),
                 cornerRadius = CornerRadius(6f, 6f)

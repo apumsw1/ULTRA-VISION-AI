@@ -19,6 +19,7 @@ class CountingEngine {
 
     private var snapshot = CountingSnapshot()
     private val countedTrackIds = mutableSetOf<String>()
+    private val lineDirectionRecordedIds = mutableSetOf<String>()
     private val recentSignatures = mutableListOf<RecentCountedSignature>()
     private val reEntrySuppressionMs = 6_000L
 
@@ -63,11 +64,14 @@ class CountingEngine {
     @Synchronized
     fun reset(): CountingSnapshot {
         countedTrackIds.clear()
+        lineDirectionRecordedIds.clear()
         recentSignatures.clear()
         snapshot = snapshot.copy(
             countsByCategory = emptyMap(),
             personStats = PersonCountingStats(),
-            uniqueTracksCounted = 0
+            uniqueTracksCounted = 0,
+            entriesCount = 0,
+            exitsCount = 0
         )
         return snapshot
     }
@@ -75,13 +79,16 @@ class CountingEngine {
     @Synchronized
     fun clearSession(): CountingSnapshot {
         countedTrackIds.clear()
+        lineDirectionRecordedIds.clear()
         recentSignatures.clear()
         snapshot = snapshot.copy(
             countsByCategory = emptyMap(),
             personStats = PersonCountingStats(),
             isCountingActive = false,
             isPaused = false,
-            uniqueTracksCounted = 0
+            uniqueTracksCounted = 0,
+            entriesCount = 0,
+            exitsCount = 0
         )
         return snapshot
     }
@@ -113,24 +120,37 @@ class CountingEngine {
             return snapshot
         }
 
-        // Prune expired re-entry signatures
         recentSignatures.removeAll { timestampMs - it.lastSeenMs > reEntrySuppressionMs }
 
         val counts = snapshot.countsByCategory.toMutableMap()
         var personStats = snapshot.personStats
         var uniqueTracks = snapshot.uniqueTracksCounted
+        var entries = snapshot.entriesCount
+        var exits = snapshot.exitsCount
 
         for (obj in detectedObjects) {
             if (obj.category !in snapshot.selectedCategories) continue
+
+            // Evaluate directional entry/exit across virtual horizontal line y = 0.50
+            if (obj.trajectory.size >= 2 && obj.trackingId !in lineDirectionRecordedIds) {
+                val prevY = obj.trajectory[obj.trajectory.size - 2].y
+                val currY = obj.trajectory.last().y
+                if (prevY < 0.5f && currY >= 0.5f) {
+                    entries++
+                    lineDirectionRecordedIds.add(obj.trackingId)
+                } else if (prevY > 0.5f && currY <= 0.5f) {
+                    exits++
+                    lineDirectionRecordedIds.add(obj.trackingId)
+                }
+            }
+
             if (!isInsideCountingZone(obj, snapshot.zoneMode)) continue
 
             if (snapshot.duplicatePreventionEnabled) {
                 if (obj.trackingId in countedTrackIds) {
-                    // Refresh spatial signature timestamp while visible
                     updateSignatureTimestamp(obj.category, obj.box, timestampMs)
                     continue
                 }
-                // Secondary spatial re-entry check for objects briefly occluded and re-tracked nearby
                 val isRecentNearby = recentSignatures.any { sig ->
                     sig.category == obj.category &&
                         hypot(sig.centerX - obj.box.centerX, sig.centerY - obj.box.centerY) < 0.08f
@@ -175,7 +195,9 @@ class CountingEngine {
         snapshot = snapshot.copy(
             countsByCategory = counts,
             personStats = personStats,
-            uniqueTracksCounted = uniqueTracks
+            uniqueTracksCounted = uniqueTracks,
+            entriesCount = entries,
+            exitsCount = exits
         )
         return snapshot
     }
@@ -206,8 +228,6 @@ class CountingEngine {
                 obj.box.centerX in 0.18f..0.82f && obj.box.centerY in 0.18f..0.82f
             }
             CountingZoneMode.VIRTUAL_LINE -> {
-                // Virtual horizontal crossing line at y = 0.50:
-                // Either box straddles y = 0.50 or trajectory crossed y = 0.50
                 val straddlesLine = obj.box.top <= 0.52f && obj.box.bottom >= 0.48f
                 val crossed = if (obj.trajectory.size >= 2) {
                     val prevY = obj.trajectory[obj.trajectory.size - 2].y

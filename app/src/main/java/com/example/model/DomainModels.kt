@@ -8,8 +8,42 @@ enum class OnlineServiceStatus(val label: String) {
     CONNECTING("Connecting"),
     AI_PROCESSING("AI Processing"),
     DETECTION_ACTIVE("Detection Active"),
+    OFFLINE_ACTIVE("Offline AI Active"),
     INTERNET_DISCONNECTED("Internet Disconnected"),
     AI_SERVICE_UNAVAILABLE("AI Service Unavailable")
+}
+
+enum class AiProcessingMode(val label: String, val subtitle: String) {
+    AUTO("Auto (Online + Offline)", "Use Gemini online when connected; LiteRT + ML Kit offline otherwise"),
+    ONLINE_PRIORITY("Online Priority", "Require Gemini cloud multimodal AI"),
+    OFFLINE_ONLY("Offline Only", "Strict on-device LiteRT + ML Kit — zero network uploads")
+}
+
+data class AiExecutionMetadata(
+    val providerName: String = "Gemini AI Logic",
+    val modelName: String = "gemini-4-hydrogen",
+    val isOffline: Boolean = false,
+    val usedFallback: Boolean = false,
+    val workersAiStatus: String = "Not Configured",
+    val acceleratorLabel: String = "Cloud",
+    val updatedAtMillis: Long = System.currentTimeMillis()
+)
+
+data class DetectedFaceInfo(
+    val trackingId: String,
+    val box: BoundingBox,
+    val enrolledIdentityName: String? = null,
+    val matchSimilarity: Float? = null,
+    val isAuthorizedEnrolledMatch: Boolean = false,
+    val smilingProbability: Float? = null,
+    val landmarkSignatureJson: String = ""
+) {
+    val displayLabel: String
+        get() = if (isAuthorizedEnrolledMatch && !enrolledIdentityName.isNullOrBlank()) {
+            enrolledIdentityName
+        } else {
+            "Unenrolled Face"
+        }
 }
 
 enum class VisionMenu(
@@ -21,21 +55,25 @@ enum class VisionMenu(
 ) {
     LIVE_VISION("live_vision", "Live Vision", "Live Vision", "Real-time embedded detection & tracking", "Core Vision"),
     OBJECT_DETECTION("object_detection", "Object Detection", "Objects", "Multi-category detection & confidence filter", "Core Vision"),
+    ROAD_SCAN_AI("road_scan_ai", "Road Scan AI", "Road Scan", "Live road damage, GPS & Road Trip Inspection", "Road Inspection & Complaint Center"),
+    ROAD_DAMAGE_MAP("road_damage_map", "GPS Road Damage Map", "Road Map", "Map pins, route path, filters & navigation", "Road Inspection & Complaint Center"),
+    ROAD_COMPLAINT_CENTER("road_complaint_center", "Road Inspection & Complaint Center", "Complaints", "Repair costs, PDF, govt complaints, vehicle claims & wallet", "Road Inspection & Complaint Center"),
     PLANT_NATURE("plant_nature", "Plant & Nature Recognition", "Plants", "Multi-tree, flower & botanical ID", "Nature & People"),
-    FACE_PERSON("face_person", "Face & Person Detection", "People", "Person/face boxes & consent-based tracking", "Nature & People"),
-    OBJECT_COUNTING("object_counting", "Object Counting", "Counting", "Selectable counters & duplicate prevention", "Analytics"),
+    FACE_PERSON("face_person", "Face & Person Detection", "People", "Authorized enrolled face matching & privacy", "Nature & People"),
+    OBJECT_COUNTING("object_counting", "Object Counting", "Counting", "Category counters, zones & entry/exit flow", "Analytics"),
     SPEED_DISTANCE("speed_distance", "Speed & Distance Analysis", "Speed/Dist", "Calibrated range & trajectory estimates", "Analytics"),
+    SPATIAL_3D("spatial_3d", "3D Spatial Visualization", "3D View", "Interactive 3D estimated scene projection", "Analytics"),
     IMAGE_MATCHING("image_matching", "Image Matching & Search", "Matching", "Online reference photos & source links", "Search & Scene"),
     SCENE_UNDERSTANDING("scene_understanding", "Scene Understanding", "Scene VQA", "Full scene relationships & visual Q&A", "Search & Scene"),
     PHOTO_EVIDENCE("photo_evidence", "Photo Evidence", "Photo", "Clean & AI-annotated photo capture", "Capture"),
-    VIDEO_RECORDING("video_recording", "Video Recording", "Video", "Independent video recorder & AI review", "Capture"),
-    OCR_SCANNER("ocr_scanner", "OCR & Text Scanner", "OCR Text", "Documents, signs, labels & copy/export", "Inspect"),
+    VIDEO_RECORDING("video_recording", "Video Recording", "Video", "Video recorder, gallery import & frame AI", "Capture"),
+    OCR_SCANNER("ocr_scanner", "OCR & Text Scanner", "OCR Text", "Camera & offline/online text extraction", "Inspect"),
     IMAGE_ANALYSIS("image_analysis", "Image Analysis", "Analyze", "Deep inspection, palette & follow-up chat", "Inspect"),
     FILE_UPLOAD("file_upload", "File Upload", "Upload", "Analyze photos, videos & documents", "Inspect"),
-    EVIDENCE_GALLERY("evidence_gallery", "Old Files & Evidence Gallery", "Gallery", "Browse saved photos, videos & reports", "Storage"),
-    REPORTS_HISTORY("reports_history", "Reports & History", "Reports", "Exportable detection, count & OCR logs", "Storage"),
+    EVIDENCE_GALLERY("evidence_gallery", "Old Files & Evidence Gallery", "Gallery", "Browse original & annotated files + Vault", "Storage"),
+    REPORTS_HISTORY("reports_history", "Reports & History", "Reports", "Exportable detection, count, OCR & road logs", "Storage"),
     PROCESSING_CENTER("processing_center", "Processing Center", "Queue", "Live tasks, failures & retry controls", "System"),
-    SETTINGS("settings", "Settings", "Settings", "Camera, AI, calibration & privacy controls", "System")
+    SETTINGS("settings", "Settings", "Settings", "Camera, Offline AI, Auto Complaint & privacy", "System")
 }
 
 enum class ObjectCategory(
@@ -78,8 +116,8 @@ enum class ObjectCategory(
                 "dog" in combined || "puppy" in combined -> DOG
                 "cat" in combined || "kitten" in combined -> CAT
                 "bird" in combined || "pigeon" in combined || "crow" in combined -> BIRD
-                "horse" in combined || "cow" in combined || "sheep" in combined || "animal" in combined -> ANIMAL
-                "bicycle" in combined || "bike" in combined && "motor" !in combined -> BICYCLE
+                "elephant" in combined || "horse" in combined || "cow" in combined || "sheep" in combined || "zebra" in combined || "giraffe" in combined || "bear" in combined || "animal" in combined -> ANIMAL
+                "bicycle" in combined || ("bike" in combined && "motor" !in combined) -> BICYCLE
                 "motorcycle" in combined || "motorbike" in combined || "scooter" in combined -> MOTORCYCLE
                 "bus" in combined -> BUS
                 "truck" in combined || "lorry" in combined -> TRUCK
@@ -91,10 +129,10 @@ enum class ObjectCategory(
                 "bush" in combined || "shrub" in combined || "hedge" in combined -> BUSH
                 "plant" in combined || "leaf" in combined || "crop" in combined || "mushroom" in combined || "fruit" in combined || "vegetable" in combined -> PLANT
                 "traffic light" in combined -> TRAFFIC_LIGHT
-                "sign" in combined -> ROAD_SIGN
+                "sign" in combined || "hydrant" in combined -> ROAD_SIGN
                 "building" in combined || "house" in combined || "structure" in combined -> BUILDING
-                "phone" in combined || "laptop" in combined || "screen" in combined || "monitor" in combined || "camera" in combined -> ELECTRONICS
-                "chair" in combined || "table" in combined || "desk" in combined || "sofa" in combined || "bench" in combined -> FURNITURE
+                "phone" in combined || "laptop" in combined || "screen" in combined || "monitor" in combined || "camera" in combined || "keyboard" in combined || "tv" in combined -> ELECTRONICS
+                "chair" in combined || "table" in combined || "desk" in combined || "sofa" in combined || "couch" in combined || "bench" in combined || "bed" in combined -> FURNITURE
                 "unknown" in combined -> UNKNOWN
                 else -> OBJECT
             }
@@ -178,7 +216,7 @@ data class DetectedObject(
 
 data class SceneUnderstandingSnapshot(
     val sceneType: String = "Standby",
-    val description: String = "Point the camera or capture a frame to run online scene analysis.",
+    val description: String = "Point the camera or capture a frame to inspect the scene.",
     val relationships: List<String> = emptyList(),
     val warnings: List<String> = emptyList(),
     val visibleText: String = "",
@@ -236,7 +274,9 @@ data class CountingSnapshot(
     val zoneMode: CountingZoneMode = CountingZoneMode.FULL_FRAME,
     val duplicatePreventionEnabled: Boolean = true,
     val personPresentationEstimateEnabled: Boolean = false,
-    val uniqueTracksCounted: Int = 0
+    val uniqueTracksCounted: Int = 0,
+    val entriesCount: Int = 0,
+    val exitsCount: Int = 0
 )
 
 data class CalibrationProfile(
@@ -267,6 +307,8 @@ enum class EvidenceCategory(val label: String) {
     AI_EVIDENCE_PHOTO("AI Evidence Photos"),
     CLEAN_PHOTO("Clean Photos"),
     RECORDED_VIDEO("Recorded Videos"),
+    ROAD_DAMAGE("Road Damage Evidence"),
+    VEHICLE_DAMAGE("Vehicle Damage Photos"),
     PLANT_ID("Plant Identification"),
     OBJECT_DETECTION("Object Detection Reports"),
     COUNTING_REPORT("Counting Reports"),
@@ -281,7 +323,8 @@ enum class ReportCategory(val label: String) {
     IMAGE_MATCHING("Image Matching"),
     OCR("OCR"),
     PHOTO_EVIDENCE("Photo Evidence"),
-    VIDEO_ANALYSIS("Video Analysis")
+    VIDEO_ANALYSIS("Video Analysis"),
+    ROAD_INSPECTION("Road Inspection Reports")
 }
 
 enum class AppThemeMode(val label: String) {
