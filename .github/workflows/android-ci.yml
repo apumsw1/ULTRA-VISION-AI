@@ -61,65 +61,157 @@ jobs:
         env:
           GOOGLE_SERVICES_JSON_BASE64: ${{ secrets.GOOGLE_SERVICES_JSON_BASE64 }}
         run: |
-          if [ ! -f "app/google-services.json" ] && [ -n "$GOOGLE_SERVICES_JSON_BASE64" ]; then
-            echo "$GOOGLE_SERVICES_JSON_BASE64" | base64 -d > app/google-services.json
-            echo "Restored app/google-services.json from CI secret."
-          fi
-
-          if [ ! -s "app/google-services.json" ]; then
-            echo "ERROR: app/google-services.json is missing or empty."
-            exit 1
-          fi
-
+          set -euo pipefail
           python3 - <<'PY'
+          import base64
+          import binascii
           import json
+          import os
           import sys
 
-          with open("app/google-services.json", "r", encoding="utf-8") as f:
-              data = json.load(f)
+          TARGET_PATH = "app/google-services.json"
+          EXPECTED_PACKAGE = "com.aistudio.ultravision.kxmqpv"
 
-          clients = data.get("client", [])
-
-          packages = [
-              c.get("client_info", {})
-               .get("android_client_info", {})
-               .get("package_name")
-              for c in clients
-          ]
-
-          expected = "com.aistudio.ultravision.kxmqpv"
-
-          if expected not in packages:
-              print(
-                  f"ERROR: Package '{expected}' missing "
-                  "in app/google-services.json"
-              )
+          def fail(message: str) -> None:
+              print(f"ERROR: {message}", file=sys.stderr)
               sys.exit(1)
 
-          print(
-              f"Verified Firebase configuration for "
-              f"'{expected}'."
+          file_exists = os.path.isfile(TARGET_PATH) and os.path.getsize(TARGET_PATH) > 0
+          restored_from_secret = False
+
+          if not file_exists:
+              secret_b64 = os.environ.get("GOOGLE_SERVICES_JSON_BASE64", "")
+              cleaned_b64 = "".join(secret_b64.split())
+              if not cleaned_b64:
+                  fail(
+                      "app/google-services.json is missing or empty, and CI secret "
+                      "GOOGLE_SERVICES_JSON_BASE64 is not set or empty. "
+                      "Either commit/push app/google-services.json for "
+                      f"'{EXPECTED_PACKAGE}' or configure repository secret "
+                      "GOOGLE_SERVICES_JSON_BASE64 (base64-encoded google-services.json) "
+                      "in GitHub Settings -> Secrets and variables -> Actions. "
+                      "(Note: secrets are not passed to pull requests from forks.)"
+                  )
+
+              # Pad base64 if trailing '=' padding was omitted when copying the secret
+              missing_padding = len(cleaned_b64) % 4
+              if missing_padding:
+                  cleaned_b64 += "=" * (4 - missing_padding)
+
+              try:
+                  decoded_bytes = base64.b64decode(cleaned_b64, validate=True)
+              except (binascii.Error, ValueError):
+                  fail(
+                      "GOOGLE_SERVICES_JSON_BASE64 is not valid Base64. "
+                      "Regenerate it without extra characters (e.g., `base64 -w 0 app/google-services.json`)."
+                  )
+
+              if not decoded_bytes:
+                  fail("GOOGLE_SERVICES_JSON_BASE64 decoded to an empty payload.")
+
+              try:
+                  decoded_text = decoded_bytes.decode("utf-8")
+              except UnicodeDecodeError:
+                  fail("GOOGLE_SERVICES_JSON_BASE64 decoded content is not valid UTF-8.")
+
+              try:
+                  parsed_secret = json.loads(decoded_text)
+              except json.JSONDecodeError as exc:
+                  fail(f"Decoded GOOGLE_SERVICES_JSON_BASE64 is not valid JSON (line {exc.lineno}, col {exc.colno}).")
+
+              if not isinstance(parsed_secret, dict):
+                  fail("Decoded GOOGLE_SERVICES_JSON_BASE64 must be a JSON object.")
+
+              os.makedirs(os.path.dirname(TARGET_PATH), exist_ok=True)
+              with open(TARGET_PATH, "w", encoding="utf-8") as f:
+                  f.write(decoded_text)
+              restored_from_secret = True
+
+          if not os.path.isfile(TARGET_PATH) or os.path.getsize(TARGET_PATH) == 0:
+              fail("app/google-services.json is missing or empty after restoration.")
+
+          try:
+              with open(TARGET_PATH, "r", encoding="utf-8") as f:
+                  data = json.load(f)
+          except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+              fail(f"app/google-services.json is not valid UTF-8 JSON ({type(exc).__name__}).")
+
+          if not isinstance(data, dict):
+              fail("app/google-services.json root must be a JSON object.")
+
+          project_info = data.get("project_info")
+          if not isinstance(project_info, dict):
+              fail("app/google-services.json is missing 'project_info' object.")
+
+          project_id = project_info.get("project_id")
+          project_number = project_info.get("project_number")
+          if not isinstance(project_id, str) or not project_id.strip():
+              fail("app/google-services.json is missing non-empty 'project_info.project_id'.")
+          if not isinstance(project_number, str) or not project_number.strip():
+              fail("app/google-services.json is missing non-empty 'project_info.project_number'.")
+
+          clients = data.get("client")
+          if not isinstance(clients, list) or not clients:
+              fail("app/google-services.json must contain a non-empty 'client' array.")
+
+          found_packages = []
+          matched_client = None
+          for client in clients:
+              if not isinstance(client, dict):
+                  continue
+              pkg = (
+                  client.get("client_info", {})
+                  .get("android_client_info", {})
+                  .get("package_name")
+              )
+              if isinstance(pkg, str) and pkg.strip():
+                  found_packages.append(pkg.strip())
+              if pkg == EXPECTED_PACKAGE:
+                  matched_client = client
+
+          if matched_client is None:
+              found_desc = ", ".join(found_packages) if found_packages else "<none>"
+              fail(
+                  f"Android package '{EXPECTED_PACKAGE}' was not found in app/google-services.json "
+                  f"(found: {found_desc}). Update Firebase config for the exact applicationId."
+              )
+
+          mobilesdk_app_id = matched_client.get("client_info", {}).get("mobilesdk_app_id")
+          if not isinstance(mobilesdk_app_id, str) or not mobilesdk_app_id.strip():
+              fail(f"Matched client for '{EXPECTED_PACKAGE}' is missing 'client_info.mobilesdk_app_id'.")
+
+          api_keys = matched_client.get("api_key")
+          has_api_key = isinstance(api_keys, list) and any(
+              isinstance(k, dict) and isinstance(k.get("current_key"), str) and k.get("current_key", "").strip()
+              for k in api_keys
           )
+          if not has_api_key:
+              fail(f"Matched client for '{EXPECTED_PACKAGE}' is missing a valid 'api_key[].current_key'.")
+
+          source_label = "CI secret GOOGLE_SERVICES_JSON_BASE64" if restored_from_secret else "repository file"
+          print(f"Firebase configuration loaded from {source_label} and verified for package '{EXPECTED_PACKAGE}'.")
           PY
 
       - name: Generate Temporary Debug Keystore
         run: |
-          keytool -genkeypair -noprompt \
-            -keystore "${{ github.workspace }}/debug.keystore" \
-            -storepass android \
-            -alias androiddebugkey \
-            -keypass android \
-            -keyalg RSA \
-            -keysize 2048 \
-            -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
+          if [ ! -s "${{ github.workspace }}/debug.keystore" ]; then
+            keytool -genkeypair -noprompt \
+              -keystore "${{ github.workspace }}/debug.keystore" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
 
           if [ ! -s "${{ github.workspace }}/debug.keystore" ]; then
             echo "ERROR: Debug keystore generation failed."
             exit 1
           fi
 
-          echo "Debug keystore generated successfully."
+          echo "Debug keystore verified."
 
       - name: Verify Gradle Wrapper
         run: |
@@ -146,7 +238,7 @@ jobs:
 
       - name: Build Debug APK
         run: |
-          ./gradlew --no-daemon clean assembleDebug
+          ./gradlew --no-daemon assembleDebug
 
       - name: Verify Generated Debug APK
         run: |
